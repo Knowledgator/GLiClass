@@ -48,6 +48,10 @@ class GLiClassServeConfig:
     max_input_chars: int = 1_000_000
     max_request_bytes: int = 10_000_000
     max_scale_steps: int = 21  # ``score`` tasks with a ``scale`` run one label per step
+    # In-sequence multi-tasking: the tasks of a request share one model row, each as a
+    # ``<<TASK>>instruction`` block followed by its labels, instead of one row per task. Needs a
+    # checkpoint trained with the <<TASK>> token; the server refuses to start otherwise.
+    in_sequence_multitask: bool = False
 
     tokenizer_threads: int = 4
 

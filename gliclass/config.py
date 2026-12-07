@@ -29,6 +29,7 @@ class GLiClassModelConfig(PretrainedConfig):
         class_token_index=-1,
         text_token_index=-1,
         example_token_index=-1,
+        task_token_index=-1,
         ignore_index=-100,
         hidden_size=None,
         projector_hidden_act="gelu",
@@ -151,6 +152,9 @@ class GLiClassModelConfig(PretrainedConfig):
             self.example_token_index = self.vocab_size + 2
         else:
             self.example_token_index = example_token_index
+
+        # <<TASK>> opens a task block of a multi-task prompt; -1: the checkpoint has no such token
+        self.task_token_index = task_token_index
 
         self.ignore_index = ignore_index
         self.projector_hidden_act = projector_hidden_act

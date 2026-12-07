@@ -13,7 +13,8 @@ import torch
 from transformers import AutoTokenizer
 
 from gliclass.model import GLiClassModel
-from gliclass.pipeline import ZeroShotClassificationPipeline, flatten_hierarchical_labels
+from gliclass.pipeline import ZeroShotClassificationPipeline, strip_task_specs, flatten_hierarchical_labels
+from gliclass.data_processing import LabelTask, TaskLabels
 
 from .api import APIError, ProcessEngine, capabilities_from_config
 from .stats import BatchStats
@@ -97,6 +98,9 @@ class GLiClassServer:
             "max_length": config.max_model_len,
             "device": self.device,
             "progress_bar": False,
+            # Explicit: on raises here when the checkpoint has no <<TASK>> token; off keeps
+            # one row per task and dotted hierarchical labels even on a checkpoint that has it.
+            "multi_task": bool(config.in_sequence_multitask),
         }
         self.pipeline = ZeroShotClassificationPipeline(
             classification_type="multi-label",
@@ -517,7 +521,7 @@ class GLiClassServer:
             outputs.extend(
                 self._run_batch_internal(
                     [row["text"] for row in part],
-                    [row["labels"] for row in part],
+                    [row_labels(row) for row in part],
                     threshold=PROCESS_ALL_SCORES,
                     multi_label=True,
                     examples=examples if any(examples) else None,
@@ -571,12 +575,28 @@ def _is_label_tree(node: Any) -> bool:
     return isinstance(node, str) or _is_string_list(node)
 
 
-def _check_labels(labels: Any, separator: str) -> list[str]:
-    """Labels of one text as a flat list; hierarchical dicts become dotted labels."""
+def row_labels(row: dict[str, Any]) -> list[str]:
+    """Pipeline labels of a process row; a row shared by several tasks runs them in one sequence."""
+    tasks = row.get("tasks")
+    if not tasks:
+        return row["labels"]
+    return TaskLabels([LabelTask(task["description"], task["labels"]) for task in tasks])
+
+
+def _check_labels(labels: Any, separator: str, to_tasks=None) -> list[str]:
+    """Labels of one text as a flat list; hierarchical dicts become dotted labels.
+
+    ``to_tasks`` (in-sequence multi-tasking): turns a labels dict into the tasks of one sequence.
+    """
     if isinstance(labels, dict):
-        if not _is_label_tree(labels):
+        if not _is_label_tree(strip_task_specs(labels)):
             raise ValueError("hierarchical labels must nest dicts whose leaves are strings or lists of strings")
-        labels = flatten_hierarchical_labels(labels, separator=separator)
+        if to_tasks is not None:
+            try:
+                return to_tasks(labels)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid task labels: {exc}") from exc
+        labels = flatten_hierarchical_labels(strip_task_specs(labels), separator=separator)
     if not _is_string_list(labels):
         raise ValueError("'labels' must be a list of strings or a hierarchical dict of them")
     return labels
@@ -602,6 +622,7 @@ def check_row(
     prompt: Any,
     adapter_id: Any,
     separator: str = ".",
+    to_tasks=None,
 ) -> list[str]:
     """Validate one text's request before it joins a batch; return its flat labels.
 
@@ -619,7 +640,7 @@ def check_row(
     if adapter_id is not None and not isinstance(adapter_id, str):
         raise ValueError("'adapter_id' must be a string")
     _check_examples(examples)
-    return _check_labels(labels, separator)
+    return _check_labels(labels, separator, to_tasks)
 
 
 def _per_text(value: Any, num_texts: int, is_item) -> bool:
@@ -738,6 +759,7 @@ def _build_deployment(config: GLiClassServeConfig):
                 prompt,
                 adapter_id,
                 separator=getattr(self.server.pipeline, "label_separator", "."),
+                to_tasks=self.server.pipeline.pipe._task_labels if self.server.pipeline.multi_task else None,
             )
             if threshold is None:
                 threshold = self.server.config.default_threshold
@@ -768,7 +790,7 @@ def _build_deployment(config: GLiClassServeConfig):
             """One process row through the dynamic batcher, shared with ``predict``: every label's score."""
             return await self._infer_batch(
                 row["text"],
-                row["labels"],
+                row_labels(row),
                 PROCESS_ALL_SCORES,
                 True,
                 row["examples"],

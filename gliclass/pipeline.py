@@ -8,7 +8,29 @@ from transformers import AutoTokenizer
 from .model import GLiClassModel, GLiClassBiEncoder
 from .utils import retrieval_augmented_text
 from .multimodal import is_processor, collate_media, get_tokenizer, process_multimodal_with_budget
-from .data_processing import format_decoder_kv_labels, format_decoder_kv_context, format_decoder_kv_sequence
+from .data_processing import (
+    TASK_TOKEN,
+    LabelTask,
+    TaskLabels,
+    format_labels,
+    format_decoder_kv_labels,
+    format_decoder_kv_context,
+    format_decoder_kv_sequence,
+)
+
+TASK_SPEC_KEYS = frozenset({"labels", "description", "classification_type", "threshold"})
+
+
+def is_task_spec(value: Any) -> bool:
+    """Whether a value of a labels dict is a task spec: {"labels": ..., and only task options}."""
+    return isinstance(value, dict) and "labels" in value and set(value) <= TASK_SPEC_KEYS
+
+
+def strip_task_specs(labels: Any) -> Any:
+    """A labels dict with every top-level task spec replaced by its labels."""
+    if not isinstance(labels, dict):
+        return labels
+    return {key: value["labels"] if is_task_spec(value) else value for key, value in labels.items()}
 
 
 def flatten_hierarchical_labels(
@@ -131,7 +153,7 @@ def build_hierarchical_output(
     if isinstance(original_labels, list):
         return {label: score_lookup.get(label, 0.0) for label in original_labels}
 
-    return _build_recursive(original_labels)
+    return _build_recursive(strip_task_specs(original_labels))
 
 
 def format_examples_prompt(
@@ -184,6 +206,7 @@ class BaseZeroShotClassificationPipeline(ABC):
         device="cuda:0",
         progress_bar=True,
         label_separator: str = ".",
+        multi_task: bool | None = None,
     ):
         self.model = model
         if isinstance(tokenizer, str):
@@ -209,6 +232,8 @@ class BaseZeroShotClassificationPipeline(ABC):
         self.example_token = "<<EXAMPLE>>"
         self.label_token = "<<LABEL>>"
         self.sep_token = "<<SEP>>"
+        self.task_token = TASK_TOKEN
+        self.multi_task = self._resolve_multi_task(multi_task)
 
         if not isinstance(device, torch.device):
             if torch.cuda.is_available() and "cuda" in device:
@@ -223,6 +248,53 @@ class BaseZeroShotClassificationPipeline(ABC):
 
         # Ensure model is in evaluation mode for inference
         self.model.eval()
+
+    # Whether the pipeline can put several tasks in one prompt (labels attend to their task description).
+    SUPPORTS_TASKS = False
+
+    def _resolve_multi_task(self, multi_task: bool | None) -> bool:
+        """Whether a labels dict is run as tasks in one sequence: <<TASK>>description + its labels, per key.
+
+        None: yes when the checkpoint was trained with the <<TASK>> token. False keeps the dotted
+        ``key.label`` labels of hierarchical labels on such a checkpoint.
+        """
+        task_token_index = getattr(self.model.config, "task_token_index", -1)
+        supported = self.SUPPORTS_TASKS and isinstance(task_token_index, int) and task_token_index >= 0
+        if multi_task is None:
+            return supported
+        if multi_task and not supported:
+            raise ValueError(
+                "multi_task=True needs a uni-encoder, encoder-decoder or decoder-kv checkpoint trained "
+                f"with the {self.task_token} token (config.task_token_index >= 0)."
+            )
+        return bool(multi_task)
+
+    def _task_labels(self, labels: Dict[str, Any]) -> TaskLabels:
+        """A labels dict as tasks: every top-level key is one task and its description.
+
+        A value is the task's labels (a list, or a nested dict that is flattened inside the task) or a
+        spec {"labels": ..., "description": ..., "classification_type": ..., "threshold": ...}.
+        Output label names stay ``key.label``.
+        """
+        tasks, names = [], []
+        for key, value in labels.items():
+            description, options = key, {}
+            if is_task_spec(value):
+                description = value.get("description") or key
+                if value.get("classification_type") is not None:
+                    options["classification_type"] = self._normalize_classification_type(value["classification_type"])
+                if value.get("threshold") is not None:
+                    options["threshold"] = float(value["threshold"])
+                value = value["labels"]
+            shown = flatten_hierarchical_labels(value, separator=self.label_separator)
+            tasks.append(LabelTask(str(description), list(shown), **options))
+            names.extend(f"{key}{self.label_separator}{label}" for label in shown)
+        return TaskLabels(tasks, names)
+
+    def _flatten_labels(self, labels: Dict[str, Any]) -> List[str]:
+        if self.multi_task:
+            return self._task_labels(labels)
+        return flatten_hierarchical_labels(strip_task_specs(labels), separator=self.label_separator)
 
     def _normalize_classification_type(self, classification_type: str | None) -> str:
         if classification_type is None:
@@ -293,13 +365,40 @@ class BaseZeroShotClassificationPipeline(ABC):
         classification_type: str,
         threshold: float,
         initial_logits: torch.Tensor | None = None,
+        normalize_sigmoid: bool = False,
     ) -> tuple[List[Dict[str, Any]], Dict[str, float]]:
         """Convert one row of logits into predictions and a complete score map.
 
         With initial_logits (uncalibrated logits of a calibrated model), every prediction also carries
         "initial_score"; "score" and the threshold use the calibrated logits.
+
+        ``TaskLabels`` are decided per task: a single-label task returns its own best label. Its scores
+        are the label sigmoids normalized over the task. The model is trained per label (BCE), so a
+        logit is the log-odds of its label; normalizing the sigmoids recovers the label distribution of
+        a single-label task and keeps the ranking, where a softmax over the logits would normalize the
+        odds and sharpen it.
         """
-        activation = (lambda x: torch.softmax(x, dim=-1)) if classification_type == "single-label" else torch.sigmoid
+        if getattr(labels, "tasks", None) is not None:
+            predictions, all_scores = [], {}
+            for task, start, end in labels.slices():
+                task_predictions, task_scores = BaseZeroShotClassificationPipeline._postprocess_logits(
+                    logits[start:end],
+                    labels[start:end],
+                    task.classification_type or classification_type,
+                    threshold if task.threshold is None else task.threshold,
+                    initial_logits=None if initial_logits is None else initial_logits[start:end],
+                    normalize_sigmoid=True,
+                )
+                predictions.extend(task_predictions)
+                all_scores.update(task_scores)
+            return predictions, all_scores
+
+        if classification_type != "single-label":
+            activation = torch.sigmoid
+        elif normalize_sigmoid:
+            activation = lambda x: torch.softmax(torch.nn.functional.logsigmoid(x), dim=-1)  # noqa: E731
+        else:
+            activation = lambda x: torch.softmax(x, dim=-1)  # noqa: E731
         scores = activation(logits[: len(labels)].float()).tolist()
         initial_scores = None
         if initial_logits is not None:
@@ -327,7 +426,7 @@ class BaseZeroShotClassificationPipeline(ABC):
             return labels
 
         if isinstance(labels, dict):
-            return flatten_hierarchical_labels(labels, separator=self.label_separator)
+            return self._flatten_labels(labels)
 
         if isinstance(labels, list):
             if len(labels) == 0:
@@ -339,7 +438,7 @@ class BaseZeroShotClassificationPipeline(ABC):
                 return labels
 
             if isinstance(first_elem, dict):
-                return [flatten_hierarchical_labels(lbl, separator=self.label_separator) for lbl in labels]
+                return [self._flatten_labels(lbl) for lbl in labels]
 
             if isinstance(first_elem, list):
                 if first_elem and isinstance(first_elem[0], dict):
@@ -596,6 +695,8 @@ class BaseZeroShotClassificationPipeline(ABC):
 
 
 class UniEncoderZeroShotClassificationPipeline(BaseZeroShotClassificationPipeline):
+    SUPPORTS_TASKS = True
+
     def __init__(
         self,
         model,
@@ -606,9 +707,18 @@ class UniEncoderZeroShotClassificationPipeline(BaseZeroShotClassificationPipelin
         device="cuda:0",
         progress_bar=True,
         label_separator: str = ".",
+        multi_task: bool | None = None,
     ):
         super().__init__(
-            model, tokenizer, max_classes, max_length, classification_type, device, progress_bar, label_separator
+            model,
+            tokenizer,
+            max_classes,
+            max_length,
+            classification_type,
+            device,
+            progress_bar,
+            label_separator,
+            multi_task=multi_task,
         )
 
     def prepare_input(self, text, labels, examples=None, prompt=None):
@@ -618,10 +728,8 @@ class UniEncoderZeroShotClassificationPipeline(BaseZeroShotClassificationPipelin
         """
         input_parts = []
 
-        # 1. Add labels
-        for label in labels:
-            label_tag = f"{self.label_token}{label}"
-            input_parts.append(label_tag)
+        # 1. Add labels (one <<TASK>>description block per task for TaskLabels)
+        input_parts.append(format_labels(labels, label_token=self.label_token, task_token=self.task_token))
         input_parts.append(self.sep_token)
 
         # 2. Add task description prompt
@@ -660,6 +768,8 @@ class UniEncoderZeroShotClassificationPipeline(BaseZeroShotClassificationPipelin
 
 
 class EncoderDecoderZeroShotClassificationPipeline(BaseZeroShotClassificationPipeline):
+    SUPPORTS_TASKS = True
+
     def __init__(
         self,
         model,
@@ -670,19 +780,23 @@ class EncoderDecoderZeroShotClassificationPipeline(BaseZeroShotClassificationPip
         device="cuda:0",
         progress_bar=True,
         label_separator: str = ".",
+        multi_task: bool | None = None,
     ):
         super().__init__(
-            model, tokenizer, max_classes, max_length, classification_type, device, progress_bar, label_separator
+            model,
+            tokenizer,
+            max_classes,
+            max_length,
+            classification_type,
+            device,
+            progress_bar,
+            label_separator,
+            multi_task=multi_task,
         )
 
     def prepare_labels_prompt(self, labels, prompt=None):
         """Match training format: Labels → SEP → Prompt."""
-        input_parts = []
-
-        for label in labels:
-            # label_tag = f"{label}{self.label_token}"
-            label_tag = f"{self.label_token}{label}"
-            input_parts.append(label_tag)
+        input_parts = [format_labels(labels, label_token=self.label_token, task_token=self.task_token)]
         input_parts.append(self.sep_token)
 
         if prompt:
@@ -734,9 +848,18 @@ class BiEncoderZeroShotClassificationPipeline(BaseZeroShotClassificationPipeline
         device="cuda:0",
         progress_bar=True,
         label_separator: str = ".",
+        multi_task: bool | None = None,
     ):
         super().__init__(
-            model, tokenizer, max_classes, max_length, classification_type, device, progress_bar, label_separator
+            model,
+            tokenizer,
+            max_classes,
+            max_length,
+            classification_type,
+            device,
+            progress_bar,
+            label_separator,
+            multi_task=multi_task,
         )
         self.labels_tokenizer = AutoTokenizer.from_pretrained(model.config.label_model_name)
 
@@ -826,6 +949,8 @@ class DecoderKVZeroShotClassificationPipeline(BaseZeroShotClassificationPipeline
     Runs a single batched forward pass per batch — no KV cache reuse.
     """
 
+    SUPPORTS_TASKS = True
+
     def prepare_input(self, text: str, labels: list[str], examples=None, prompt: str | None = None) -> str:
         examples_text = self._format_examples_for_input(examples) if examples else ""
         return format_decoder_kv_sequence(
@@ -835,6 +960,7 @@ class DecoderKVZeroShotClassificationPipeline(BaseZeroShotClassificationPipeline
             examples=examples_text,
             label_token=self.label_token,
             sep_token=self.sep_token,
+            task_token=self.task_token,
         )
 
     def _build_context_and_labels(self, texts, labels, same_labels, examples, prompt):
@@ -846,7 +972,9 @@ class DecoderKVZeroShotClassificationPipeline(BaseZeroShotClassificationPipeline
             text_prompt = self._format_prompt(prompt, i) or ""
             contexts.append(format_decoder_kv_context(text, text_prompt, examples_text))
             label_sequences.append(
-                format_decoder_kv_labels(item_labels, label_token=self.label_token, sep_token=self.sep_token)
+                format_decoder_kv_labels(
+                    item_labels, label_token=self.label_token, sep_token=self.sep_token, task_token=self.task_token
+                )
             )
         return contexts, label_sequences
 
@@ -1014,6 +1142,7 @@ class ZeroShotClassificationPipeline:
         device: str = "cuda:0",
         progress_bar: bool = True,
         label_separator: str = ".",
+        multi_task: bool | None = None,
     ):
         """
         Initialize the classification pipeline.
@@ -1027,6 +1156,9 @@ class ZeroShotClassificationPipeline:
             device: Device to run inference on
             progress_bar: Whether to show progress bar
             label_separator: Separator for hierarchical label notation (default: ".")
+            multi_task: Run a labels dict as several tasks in one sequence: every top-level key is a
+                task description followed by its labels, and single-label decisions are made per task.
+                None (default): on when the checkpoint was trained with the <<TASK>> token.
         """
         if isinstance(model, str):
             model = GLiClassBiEncoder.from_pretrained(model)
@@ -1035,22 +1167,59 @@ class ZeroShotClassificationPipeline:
 
         if model.config.architecture_type == "uni-encoder":
             self.pipe = UniEncoderZeroShotClassificationPipeline(
-                model, tokenizer, max_classes, max_length, classification_type, device, progress_bar, label_separator
+                model,
+                tokenizer,
+                max_classes,
+                max_length,
+                classification_type,
+                device,
+                progress_bar,
+                label_separator,
+                multi_task=multi_task,
             )
         elif model.config.architecture_type in {"encoder-decoder", "encoder-decoder-cls"}:
             self.pipe = EncoderDecoderZeroShotClassificationPipeline(
-                model, tokenizer, max_classes, max_length, classification_type, device, progress_bar, label_separator
+                model,
+                tokenizer,
+                max_classes,
+                max_length,
+                classification_type,
+                device,
+                progress_bar,
+                label_separator,
+                multi_task=multi_task,
             )
         elif model.config.architecture_type in {"bi-encoder", "bi-encoder-fused"}:
             self.pipe = BiEncoderZeroShotClassificationPipeline(
-                model, tokenizer, max_classes, max_length, classification_type, device, progress_bar, label_separator
+                model,
+                tokenizer,
+                max_classes,
+                max_length,
+                classification_type,
+                device,
+                progress_bar,
+                label_separator,
+                multi_task=multi_task,
             )
         elif model.config.architecture_type == "decoder-kv":
             self.pipe = DecoderKVZeroShotClassificationPipeline(
-                model, tokenizer, max_classes, max_length, classification_type, device, progress_bar, label_separator
+                model,
+                tokenizer,
+                max_classes,
+                max_length,
+                classification_type,
+                device,
+                progress_bar,
+                label_separator,
+                multi_task=multi_task,
             )
         else:
             raise NotImplementedError("This architecture is not implemented")
+
+    @property
+    def multi_task(self) -> bool:
+        """Whether labels dicts run as tasks in one sequence."""
+        return self.pipe.multi_task
 
     def flatten_labels(self, labels: List[str] | Dict[str, Any]) -> List[str]:
         """

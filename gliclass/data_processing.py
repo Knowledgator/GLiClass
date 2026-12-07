@@ -8,6 +8,69 @@ from torch.nn.utils.rnn import pad_sequence
 
 from .multimodal import MEDIA_KEYS, is_processor, collate_media, get_tokenizer, process_multimodal_with_budget
 
+TASK_TOKEN = "<<TASK>>"
+
+
+@dataclass
+class LabelTask:
+    """One classification task of a multi-task prompt: a description and the labels the model sees."""
+
+    description: str
+    labels: list[str]
+    classification_type: str | None = None  # None: the classification type of the call
+    threshold: float | None = None  # None: the threshold of the call
+
+
+class TaskLabels(list):
+    """Labels of a multi-task prompt.
+
+    The list itself holds one output name per label, in prompt order (all labels of the first task, then
+    the second, ...), so everything that works with a flat label list keeps working. ``tasks`` says how the
+    labels are grouped and what the model is shown.
+    """
+
+    def __init__(self, tasks, names=None):
+        tasks = list(tasks)
+        shown = [label for task in tasks for label in task.labels]
+        super().__init__(shown if names is None else names)
+        if len(self) != len(shown):
+            raise ValueError(f"{len(self)} label names were given for {len(shown)} task labels")
+        self.tasks = tasks
+
+    def slices(self):
+        """(task, start, end) for every task; ``self[start:end]`` are the names of its labels."""
+        start = 0
+        for task in self.tasks:
+            yield task, start, start + len(task.labels)
+            start += len(task.labels)
+
+
+def format_labels(
+    labels: list[str],
+    *,
+    label_token: str = "<<LABEL>>",
+    task_token: str = TASK_TOKEN,
+    label_token_first: bool = True,
+) -> str:
+    """Format the labels of one prompt; ``TaskLabels`` become one block per task.
+
+    label_token_first (encoder layouts): <<TASK>>description<<LABEL>>label1<<LABEL>>label2<<TASK>>...
+    otherwise (decoder-kv, causal):      description<<TASK>>label1<<LABEL>>label2<<LABEL>>description<<TASK>>...
+
+    A label belongs to the last <<TASK>> before it. Plain label lists have no <<TASK>> block.
+    """
+    tasks = getattr(labels, "tasks", None)
+    if tasks is None:
+        tasks = [LabelTask("", list(labels))]
+        task_token = ""
+    parts = []
+    for task in tasks:
+        description = str(task.description or "")
+        parts.append(f"{task_token}{description}" if label_token_first else f"{description}{task_token}")
+        for label in task.labels:
+            parts.append(f"{label_token}{label!s}" if label_token_first else f"{label!s}{label_token}")
+    return "".join(parts)
+
 
 def format_decoder_kv_context(text: str, prompt: str = "", examples: str = "", media: str = "") -> str:
     """Format the persistent context portion of a decoder-KV sequence.
@@ -22,13 +85,11 @@ def format_decoder_kv_labels(
     *,
     label_token: str = "<<LABEL>>",
     sep_token: str = "<<SEP>>",
+    task_token: str = TASK_TOKEN,
 ) -> str:
-    """Format the transient label portion of a decoder-KV sequence."""
-    parts = [sep_token]
-    for label in labels:
-        parts.extend((label, label_token))
-    parts.append(sep_token)
-    return "".join(parts)
+    """Format the transient label portion of a decoder-KV sequence (``TaskLabels``: one block per task)."""
+    body = format_labels(labels, label_token=label_token, task_token=task_token, label_token_first=False)
+    return f"{sep_token}{body}{sep_token}"
 
 
 def format_decoder_kv_sequence(
@@ -40,13 +101,22 @@ def format_decoder_kv_sequence(
     label_token: str = "<<LABEL>>",
     sep_token: str = "<<SEP>>",
     media: str = "",
+    task_token: str = TASK_TOKEN,
 ) -> str:
     """Format a complete decoder-KV sequence for training or classic inference."""
     return format_decoder_kv_context(text, prompt, examples, media) + format_decoder_kv_labels(
         labels,
         label_token=label_token,
         sep_token=sep_token,
+        task_token=task_token,
     )
+
+
+def record_labels(example) -> list[str]:
+    """Every label of a training record: its ``all_labels``, or those of all its ``tasks``."""
+    if "tasks" in example:
+        return [label for task in example["tasks"] for label in task.get("all_labels", [])]
+    return example.get("all_labels", [])
 
 
 @dataclass
@@ -63,6 +133,16 @@ class AugmentationConfig:
     random_add_synonyms_prob: float = 0.1
     random_add_examples_prob: float = 0.25
     max_num_examples: int = 5
+
+    # Multi-task prompts (need a model with the <<TASK>> token); off by default.
+    # A flat record becomes a one-task record: its prompt is the task description.
+    random_task_format_prob: float = 0.0
+    # Task records get up to max_added_tasks more tasks: the label sets (and prompts) of other
+    # records that share no label with them, with every label negative.
+    random_add_tasks_prob: float = 0.0
+    max_added_tasks: int = 2
+    # A task loses its description.
+    random_task_description_removal_prob: float = 0.0
 
 
 class DataAugmenter:
@@ -94,7 +174,7 @@ class DataAugmenter:
         if not self.examples:
             return text
         example = random.sample(self.examples, k=1)[0]
-        curr_labels = example["all_labels"]
+        curr_labels = record_labels(example)
         joint_labels = set(all_labels) & set(curr_labels)
         if len(joint_labels):
             return text
@@ -161,7 +241,7 @@ class DataAugmenter:
 
         if not candidate_examples:
             for example in self.examples:
-                example_label_set = set(example["true_labels"])
+                example_label_set = set(example.get("true_labels", ()))
                 example_text = example["text"]
 
                 overlap = item_label_set & example_label_set
@@ -184,9 +264,65 @@ class DataAugmenter:
 
         return item
 
+    def to_task_item(self, item):
+        """A flat record as a one-task record; its prompt becomes the task description."""
+        item = dict(item)
+        task = {
+            "description": item.pop("prompt", ""),
+            "all_labels": item.pop("all_labels"),
+            "true_labels": item.pop("true_labels"),
+        }
+        item["tasks"] = [task]
+        return item
+
+    def add_random_tasks(self, item):
+        """Add the label sets of other records as extra tasks whose labels are all negative.
+
+        Only label sets that share no label with the record are used, so a negative is never a label
+        the text was annotated with.
+        """
+        if not self.examples:
+            return item
+        used = set(record_labels(item))
+        for _ in range(random.randint(1, max(1, self.config.max_added_tasks))):
+            source = random.choice(self.examples)
+            if "tasks" in source:
+                if not source["tasks"]:
+                    continue
+                source = random.choice(source["tasks"])
+                description = source.get("description", source.get("prompt", ""))
+            else:
+                description = source.get("prompt", "")
+            labels = list(dict.fromkeys(source.get("all_labels", [])))
+            if not labels or used & set(labels):
+                continue
+            item["tasks"].append({"description": description, "all_labels": labels, "true_labels": []})
+            used.update(labels)
+        return item
+
+    def augment_tasks(self, item):
+        """Augment a task record: labels are removed / added per task, tasks are added, descriptions dropped."""
+        for task in item["tasks"]:
+            if random.random() < self.config.random_label_removal_prob:
+                task["true_labels"], task["all_labels"] = self.remove_labels(task["true_labels"], task["all_labels"])
+            if random.random() < self.config.random_label_addition_prob:
+                known = set(task["all_labels"])
+                added = [label for label in self.add_random_labels([]) if label not in known]
+                task["all_labels"] = task["all_labels"] + list(dict.fromkeys(added))
+        if random.random() < self.config.random_add_tasks_prob:
+            item = self.add_random_tasks(item)
+        for task in item["tasks"]:
+            if random.random() < self.config.random_task_description_removal_prob:
+                task["description"] = ""
+                task.pop("prompt", None)
+        return item
+
     def augment(self, item):
         if not self.config.enabled:
             return item
+
+        if "tasks" in item:
+            return self.augment_tasks(copy.deepcopy(item))
 
         text = copy.deepcopy(item["text"])
         true_labels = copy.deepcopy(item["true_labels"])
@@ -219,6 +355,14 @@ class DataAugmenter:
 
         if random.random() < self.config.random_add_examples_prob:
             aug_item = self.add_random_examples(aug_item)
+
+        if random.random() < self.config.random_task_format_prob:
+            aug_item = self.to_task_item(aug_item)
+            if random.random() < self.config.random_add_tasks_prob:
+                aug_item = self.add_random_tasks(aug_item)
+            for task in aug_item["tasks"]:
+                if random.random() < self.config.random_task_description_removal_prob:
+                    task["description"] = ""
 
         return aug_item
 
@@ -260,6 +404,7 @@ class GLiClassDataset(Dataset):
         self.sep_token = "<<SEP>>"
         self.label_token = "<<LABEL>>"
         self.example_token = "<<EXAMPLE>>"
+        self.task_token = TASK_TOKEN
         self.augmenter = DataAugmenter(augment_config, examples, self.dataset_labels, label2description)
         print("Total labels: ", len(self.dataset_labels))
 
@@ -283,14 +428,15 @@ class GLiClassDataset(Dataset):
                     [
                         str(example.get("prompt", "")),
                         str(example["text"])[: self.max_length * 16],
-                        *map(str, example.get("all_labels", [])),
+                        *(str(task.get("description", task.get("prompt", ""))) for task in example.get("tasks", [])),
+                        *map(str, record_labels(example)),
                     ]
                 )
                 for example in chunk
             ]
             ids = tokenizer(texts, add_special_tokens=False)["input_ids"]
             for example, text_ids in zip(chunk, ids):
-                length = len(text_ids) + 2 * len(example.get("all_labels", [])) + 4
+                length = len(text_ids) + 2 * len(record_labels(example)) + len(example.get("tasks", [])) + 4
                 length += sum(self._estimate_image_tokens(image) for image in example.get("images") or [])
                 length += self.ESTIMATED_AUDIO_TOKENS * len(example.get("audio") or [])
                 lengths.append(min(length, self.max_length))
@@ -322,10 +468,45 @@ class GLiClassDataset(Dataset):
     def collect_dataset_labels(self):
         dataset_labels = set()
         for example in self._data:
-            dataset_labels.update(set(example["all_labels"]))
+            dataset_labels.update(set(record_labels(example)))
         return dataset_labels
 
+    def resolve_tasks(self, example):
+        """Turn a task record into the flat form the tokenizers below work with.
+
+        Record: {"text", "tasks": [{"description", "all_labels", "true_labels"}, ...]}. Its labels become
+        one ``TaskLabels`` list in prompt order with one target per label slot, so a label text may appear
+        in several tasks with a different target in each. Every task is scored per label (BCE / focal loss).
+        """
+        if self.problem_type != "multi_label_classification":
+            raise ValueError("Records with 'tasks' need problem_type='multi_label_classification'.")
+        records = list(example["tasks"])
+        if self.shuffle_labels:
+            random.shuffle(records)
+        tasks, targets = [], []
+        for record in records:
+            labels = list(record["all_labels"])
+            if self.shuffle_labels:
+                random.shuffle(labels)
+            true_labels = record.get("true_labels", [])
+            if isinstance(true_labels, dict):
+                targets.extend(float(true_labels.get(label, 0.0)) for label in labels)
+            else:
+                targets.extend(1.0 if label in true_labels else 0.0 for label in labels)
+            tasks.append(LabelTask(str(record.get("description", record.get("prompt", "")) or ""), labels))
+        example = dict(example)
+        example["all_labels"] = TaskLabels(tasks)
+        example["label_targets"] = targets
+        return example
+
+    def shuffle_example_labels(self, example):
+        # the labels of a task record are shuffled within their tasks by resolve_tasks
+        if self.shuffle_labels and "label_targets" not in example:
+            random.shuffle(example["all_labels"])
+
     def prepare_labels(self, example, label2idx, problem_type):
+        if "label_targets" in example:
+            return torch.tensor(example["label_targets"])
         if problem_type == "single_label_classification":
             labels = label2idx[example["true_labels"][0]]
         elif problem_type == "multi_label_classification":
@@ -338,13 +519,14 @@ class GLiClassDataset(Dataset):
         return torch.tensor(labels)
 
     def prepare_prompt(self, item, label_token_first=True):
-        prompt_texts = []
-        for label in item["all_labels"]:
-            if label_token_first:
-                label_tag = f"{self.label_token}{label!s}"
-            else:
-                label_tag = f"{label!s}{self.label_token}"
-            prompt_texts.append(label_tag)
+        prompt_texts = [
+            format_labels(
+                item["all_labels"],
+                label_token=self.label_token,
+                task_token=self.task_token,
+                label_token_first=label_token_first,
+            )
+        ]
         prompt_texts.append(self.sep_token)
         prompt = item.get("prompt", "")
         prompt_texts.append(prompt)
@@ -373,8 +555,7 @@ class GLiClassDataset(Dataset):
         return tokenized_inputs
 
     def tokenize_and_prepare_labels_for_uniencoder(self, example):
-        if self.shuffle_labels:
-            random.shuffle(example["all_labels"])
+        self.shuffle_example_labels(example)
         input_text = self.prepare_prompt(example)
         examples_text = self.format_examples(example)
         if self.prompt_first:
@@ -395,8 +576,7 @@ class GLiClassDataset(Dataset):
 
         Format: [prompt][examples]text<<SEP>>label1<<LABEL>>label2<<LABEL>>...<<SEP>>
         """
-        if self.shuffle_labels:
-            random.shuffle(example["all_labels"])
+        self.shuffle_example_labels(example)
 
         prompt = example.get("prompt", "")
         examples_text = self.format_examples(example)
@@ -411,6 +591,7 @@ class GLiClassDataset(Dataset):
                 label_token=self.label_token,
                 sep_token=self.sep_token,
                 media=media,
+                task_token=self.task_token,
             )
 
         label2idx = {label: idx for idx, label in enumerate(example["all_labels"])}
@@ -420,15 +601,27 @@ class GLiClassDataset(Dataset):
                 self.tokenizer, build, text, example.get("images") or [], example.get("audio") or [], self.max_length
             )
         else:
-            tokenized_inputs = self.tokenize(build(text))
+            tokenized_inputs = self.tokenize(build(self.fit_text(text, build)))
         tokenized_inputs["labels"] = self.prepare_labels(example, label2idx, self.problem_type)
-        tokenized_inputs["labels_text"] = example["all_labels"]
+        tokenized_inputs["labels_text"] = list(example["all_labels"])
         tokenized_inputs["input_texts"] = example["text"]
         return tokenized_inputs
 
+    def fit_text(self, text, build):
+        """Shorten the text so that build(text) fits max_length.
+
+        The labels end a decoder-kv sequence, so truncating the sequence would cut labels (and with
+        several tasks, whole tasks) instead of text.
+        """
+        tokenizer = get_tokenizer(self.tokenizer)
+        overflow = len(tokenizer(build(text))["input_ids"]) - self.max_length
+        if overflow <= 0:
+            return text
+        text_ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+        return tokenizer.decode(text_ids[: max(0, len(text_ids) - overflow)])
+
     def tokenize_and_prepare_labels_for_encoder_decoder(self, example):
-        if self.shuffle_labels:
-            random.shuffle(example["all_labels"])
+        self.shuffle_example_labels(example)
         class_texts = self.prepare_prompt(example, label_token_first=True)
         class_texts = "".join(class_texts)
         examples_text = self.format_examples(example)
@@ -444,8 +637,7 @@ class GLiClassDataset(Dataset):
         return tokenized_inputs
 
     def tokenize_and_prepare_labels_for_biencoder(self, example):
-        if self.shuffle_labels:
-            random.shuffle(example["all_labels"])
+        self.shuffle_example_labels(example)
 
         def prepare_prompt(labels):
             prompt_texts = []
@@ -496,6 +688,8 @@ class GLiClassDataset(Dataset):
 
     def _prepare(self, example):
         example = self.augmenter.augment(example)
+        if "tasks" in example:
+            example = self.resolve_tasks(example)
 
         if self.architecture_type == "uni-encoder":
             model_inputs = self.tokenize_and_prepare_labels_for_uniencoder(example)

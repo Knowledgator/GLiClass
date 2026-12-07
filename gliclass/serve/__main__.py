@@ -247,6 +247,13 @@ def build_parser() -> argparse.ArgumentParser:
     process_group.add_argument(
         "--max-scale-steps", type=int, default=None, help="Maximum steps of a score task's scale (default: 21)"
     )
+    process_group.add_argument(
+        "--in-sequence-multitask",
+        action="store_true",
+        default=None,
+        help="Run the tasks of a request in one model row, each as a <<TASK>> block with its labels "
+        "(needs a checkpoint trained with the <<TASK>> token)",
+    )
 
     polylora_group = parser.add_argument_group("PolyLoRA Configuration")
     polylora_group.add_argument(
@@ -371,6 +378,7 @@ def config_from_args(args: argparse.Namespace) -> GLiClassServeConfig:
         "max_input_chars": args.max_input_chars,
         "max_request_bytes": args.max_request_bytes,
         "max_scale_steps": args.max_scale_steps,
+        "in_sequence_multitask": args.in_sequence_multitask,
     }
     config.update(**cli_overrides)
     config.__post_init__()

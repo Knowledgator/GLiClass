@@ -307,6 +307,15 @@ class GLiClassBaseModel(nn.Module):  # ):
         if not self.config.embed_class_token:
             span_mask = span_mask & ~class_token_mask.unsqueeze(1)
 
+        task_token_index = getattr(self.config, "task_token_index", -1)
+        if task_token_index is not None and task_token_index >= 0:
+            # multi-task prompts: <<LABEL>>last label of a task<<TASK>>description of the next<<LABEL>>...
+            # a task description (the tokens whose last marker is <<TASK>>) belongs to no label
+            positions = torch.arange(input_ids.shape[-1], device=input_ids.device).unsqueeze(0)
+            last_class = torch.where(class_token_mask, positions, -1).cummax(dim=-1).values
+            last_task = torch.where(input_ids == task_token_index, positions, -1).cummax(dim=-1).values
+            span_mask = span_mask & (last_class > last_task).unsqueeze(1)
+
         span_float = span_mask.to(token_embeds.dtype)  # (batch, max_embed_dim, seq)
         class_counts = span_float.sum(dim=-1, keepdim=True).clamp(min=1)
         classes_embedding = torch.einsum("bks,bsd->bkd", span_float, token_embeds) / class_counts

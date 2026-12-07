@@ -424,6 +424,7 @@ class StreamingZeroShotClassificationPipeline(DecoderKVZeroShotClassificationPip
                 batch["labels"][index],
                 label_token=self.label_token,
                 sep_token=self.sep_token,
+                task_token=self.task_token,
             )
             tokenized = self.tokenizer(sequence, return_tensors="pt", add_special_tokens=False)
             label_ids.append(tokenized["input_ids"].to(self.device))

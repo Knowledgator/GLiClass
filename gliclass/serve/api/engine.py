@@ -15,6 +15,13 @@ row even when their mode or threshold differ. Tasks with different labels get
 their own rows, because labels attend to each other in the prompt; all rows of
 a request, and of every request batched with it, still share the dynamic
 batcher's forward passes.
+
+With in-sequence multi-tasking (the deployment's ``in_sequence_multitask``, for
+checkpoints trained with the ``<<TASK>>`` token) the tasks of a request share
+one row instead: every task is a ``<<TASK>>instruction`` block followed by its
+labels. Tasks are packed in request order while the row fits the model window
+and the label capacity; tasks with another adapter go to another row, and a
+task with few-shot examples keeps a row of its own.
 """
 
 from __future__ import annotations
@@ -44,8 +51,9 @@ RowOutput = list[dict[str, Any]]  # [{"label": text, "score": float}, ...] for e
 class RowRef:
     task: TaskSpec
     row: Row
-    tokens: int
+    tokens: int  # tokens of the row; 0 when an earlier task of the request already counts it
     slot: int = -1
+    offset: int | None = None  # where the task's labels start in a row shared by several tasks
 
 
 @dataclass
@@ -67,7 +75,9 @@ class ProcessEngine:
       dynamic batcher can merge rows from many requests.
 
     A row is ``{"text", "labels", "prompt", "examples", "adapter_id"}``; its output
-    lists every label with its independent score.
+    lists every label with its independent score, in label order. A row shared by
+    several tasks also has ``"tasks": [{"description", "labels"}, ...]``; its
+    ``labels`` are those of all its tasks, in task order.
     """
 
     def __init__(
@@ -247,9 +257,30 @@ class ProcessEngine:
             checked.add(task.adapter_id)
 
         plan = Plan(parsed=parsed)
-        for task in parsed.tasks:
+        text = parsed.rendered.text
+        refs: dict[int, RowRef] = {}
+        for pack in self.pack(parsed):
+            if len(pack) > 1:
+                row = {
+                    "text": text,
+                    "labels": [label.text for _, task in pack for label in task.labels],
+                    "tasks": [
+                        {"description": task.instruction or "", "labels": [label.text for label in task.labels]}
+                        for _, task in pack
+                    ],
+                    "prompt": None,
+                    "examples": None,
+                    "adapter_id": pack[0][1].adapter_id,
+                }
+                tokens = self.count_tokens(text) + sum(self.task_tokens(task) for _, task in pack)
+                offset = 0
+                for position, (index, task) in enumerate(pack):
+                    refs[index] = RowRef(task=task, row=row, tokens=0 if position else tokens, offset=offset)
+                    offset += len(task.labels)
+                continue
+            index, task = pack[0]
             row = {
-                "text": parsed.rendered.text,
+                "text": text,
                 "labels": [label.text for label in task.labels],
                 "prompt": task.instruction,
                 "examples": task.examples,
@@ -265,13 +296,52 @@ class ProcessEngine:
                     "/input",
                     {"task": task.name, "tokens": tokens, "max_input_tokens": self.max_tokens},
                 )
-            plan.refs.append(RowRef(task=task, row=row, tokens=tokens))
+            refs[index] = RowRef(task=task, row=row, tokens=tokens)
+        plan.refs = [refs[index] for index in range(len(parsed.tasks))]  # results keep the request's task order
         return plan
+
+    def task_tokens(self, task: TaskSpec) -> int:
+        """Tokens of one task block: its marker, instruction and labels (plus a marker each)."""
+        instruction = self.count_tokens(task.instruction) if task.instruction else 0
+        return 1 + instruction + sum(self.count_tokens(label.text) + 1 for label in task.labels)
+
+    def pack(self, parsed: ParsedRequest) -> list[list[tuple[int, TaskSpec]]]:
+        """Tasks grouped by the row that scores them, as ``(index in the request, task)``.
+
+        One task per row, unless the deployment runs in-sequence multi-tasking.
+        """
+        tasks = list(enumerate(parsed.tasks))
+        if not self.capabilities.in_sequence_multitask:
+            return [[item] for item in tasks]
+        max_labels = self.capabilities.limit("max_labels_per_task")
+        text_tokens = self.count_tokens(parsed.rendered.text)
+        packs: list[list[tuple[int, TaskSpec]]] = []
+        open_packs: dict[str | None, tuple[list[tuple[int, TaskSpec]], list[int]]] = {}
+        for index, task in tasks:
+            tokens, labels = self.task_tokens(task), len(task.labels)
+            if task.examples:
+                packs.append([(index, task)])
+                continue
+            current = open_packs.get(task.adapter_id)
+            if current is not None:
+                pack, (used_tokens, used_labels) = current
+                fits = used_tokens + tokens <= self.max_tokens and not (
+                    max_labels and used_labels + labels > max_labels
+                )
+                if fits:
+                    pack.append((index, task))
+                    current[1][:] = [used_tokens + tokens, used_labels + labels]
+                    continue
+            pack = [(index, task)]
+            packs.append(pack)
+            open_packs[task.adapter_id] = (pack, [text_tokens + tokens, labels])
+        return packs
 
     @staticmethod
     def _row_key(row: Row) -> tuple:
         examples = json.dumps(row["examples"], sort_keys=True) if row["examples"] else None
-        return (row["text"], tuple(row["labels"]), row["prompt"], examples, row["adapter_id"])
+        tasks = json.dumps(row["tasks"], sort_keys=True) if row.get("tasks") else None
+        return (row["text"], tuple(row["labels"]), row["prompt"], examples, row["adapter_id"], tasks)
 
     def _schedule(self, plans: list[tuple[int, Plan]]) -> list[Row]:
         """Unique rows of all plans; every ``RowRef`` gets the slot of its row."""
@@ -323,7 +393,7 @@ class ProcessEngine:
         results: dict[str, Any] = {}
         for ref, output in zip(plan.refs, plan.outputs or [], strict=True):
             task = ref.task
-            scores = self.label_scores(task, output)
+            scores = self.label_scores(task, output, ref.offset)
             if task.type == "boolean":
                 result = self.boolean_result(task, scores)
             elif task.scale is not None:
@@ -337,15 +407,24 @@ class ProcessEngine:
         response: dict[str, Any] = {"model": parsed.model, "results": results}
         if parsed.options.include_usage:
             response["usage"] = {
-                "rows": len(plan.refs),
+                "rows": len({id(ref.row) for ref in plan.refs}),
                 "tokens": sum(ref.tokens for ref in plan.refs),
                 "latency_ms": round((time.perf_counter() - plan.started) * 1000.0, 1),
             }
         return response
 
     @staticmethod
-    def label_scores(task: TaskSpec, output: RowOutput) -> dict[str, float]:
-        """Score per label ID, in the task's label order."""
+    def label_scores(task: TaskSpec, output: RowOutput, offset: int | None = None) -> dict[str, float]:
+        """Score per label ID, in the task's label order.
+
+        ``offset``: the task shares its row with other tasks, and its labels start there in the
+        row's output. Tasks of one row may use the same label text, so they are read by position.
+        """
+        if offset is not None:
+            items = (output or [])[offset : offset + len(task.labels)]
+            if len(items) != len(task.labels):
+                raise RuntimeError(f"Row output has no scores for all labels of task '{task.name}'")
+            return {label.id: float(item.get("score", 0.0)) for label, item in zip(task.labels, items)}
         by_text = {item.get("label"): float(item.get("score", 0.0)) for item in output or []}
         return {label.id: by_text.get(label.text, 0.0) for label in task.labels}
 
