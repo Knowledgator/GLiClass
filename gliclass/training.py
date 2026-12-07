@@ -10,6 +10,7 @@ from tqdm import tqdm
 from torch import nn
 from transformers import ZeroShotClassificationPipeline as TransformersClassificationPipeline
 from torch.utils.data import Dataset, DataLoader
+from torch.optim.optimizer import Optimizer
 from transformers.trainer import (
     get_parameter_names,
     is_sagemaker_mp_enabled,
@@ -269,6 +270,183 @@ class EWC:
             self._normalize_fisher()
 
 
+class CPUOffloadAdamW(Optimizer):
+    """AdamW with fp32 master weights and optimizer state on the CPU, for backbones too large to fine-tune on one GPU.
+
+    The GPU holds the large trainable weights in bf16 only. Per large parameter the CPU holds an fp32 master copy, an
+    fp32 gradient accumulator and the Adam moments. An optimizer step moves the gradients to the CPU, runs fused AdamW
+    on the masters and writes the masters back to the GPU rounded to bf16, so updates smaller than the bf16 resolution
+    still add up in the masters. Parameters that are not bf16 (norms, small tensors, new heads) are stepped on the GPU
+    by a regular AdamW.
+
+    Gradients:
+        offload_gradients=False  bf16 gradients accumulate on the GPU and move to the CPU once per optimizer step.
+        offload_gradients=True   every parameter's gradient moves to the CPU accumulator (fp32) as soon as backward has
+                                 produced it and is freed on the GPU: no gradient memory on the GPU, but one transfer
+                                 of all gradients per backward pass. Gradient clipping then happens here (max_grad_norm),
+                                 since the trainer no longer sees the gradients.
+
+    The CPU masters and Adam moments are not part of state_dict() (hundreds of GB for a 35B backbone): a resumed run
+    starts them again from the checkpoint's weights.
+    """
+
+    def __init__(
+        self,
+        params,
+        lr: float = 1e-3,
+        betas=(0.9, 0.999),
+        eps: float = 1e-8,
+        weight_decay: float = 0.01,
+        offload_gradients: bool = False,
+        max_grad_norm: float | None = None,
+    ):
+        # Optimizer.__init__ is skipped on purpose (as in torchao's CPUOffloadOptimizer): the two inner optimizers
+        # own the parameter groups; subclassing keeps LR schedulers and accelerate working.
+        groups = list(params)
+        if groups and not isinstance(groups[0], dict):
+            groups = [{"params": groups}]
+        adam_kwargs = {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay}
+        self.defaults = dict(adam_kwargs)
+        self.offload_gradients = offload_gradients
+        self.max_grad_norm = max_grad_norm
+
+        self._host = {}  # device parameter -> fp32 master on the CPU (its .grad is the accumulator)
+        self._stage = {}  # device parameter -> pinned CPU buffer in the device dtype, for both transfer directions
+        self._pending = {}  # device parameter -> event of a gradient transfer that is not accumulated yet
+        self._accumulated = set()  # device parameters whose accumulator holds gradients of the current step
+        host_groups, device_groups = [], []
+        for group in groups:
+            options = {key: value for key, value in group.items() if key != "params"}
+            host_params, device_params = [], []
+            for param in group["params"]:
+                if not param.requires_grad:
+                    continue
+                if param.is_cuda and param.dtype == torch.bfloat16:
+                    host = param.detach().to("cpu", torch.float32)
+                    host.grad = torch.zeros_like(host)
+                    self._host[param] = host
+                    self._stage[param] = torch.empty(param.shape, dtype=param.dtype).pin_memory()
+                    host_params.append(host)
+                    if offload_gradients:
+                        param.register_post_accumulate_grad_hook(self._offload_hook)
+                else:
+                    device_params.append(param)
+            if host_params:
+                host_groups.append({**options, "params": host_params})
+            if device_params:
+                device_groups.append({**options, "params": device_params})
+        if not host_groups:
+            raise ValueError("CPUOffloadAdamW found no trainable bf16 CUDA parameters to offload.")
+
+        self._stream = torch.cuda.Stream()
+        self.host_optimizer = torch.optim.AdamW(host_groups, fused=True, **adam_kwargs)
+        self.device_optimizer = torch.optim.AdamW(device_groups, **adam_kwargs) if device_groups else None
+        offloaded = sum(host.numel() for host in self._host.values())
+        print(
+            f"CPUOffloadAdamW: {offloaded / 1e9:.2f}B parameters in {len(self._host)} tensors have fp32 masters and "
+            f"Adam state on the CPU (~{offloaded * 18 / 1e9:.0f} GB RAM); gradients "
+            + ("move to the CPU after every backward pass" if offload_gradients else "accumulate on the GPU")
+        )
+
+    @property
+    def param_groups(self):
+        groups = list(self.host_optimizer.param_groups)
+        if self.device_optimizer is not None:
+            groups += self.device_optimizer.param_groups
+        return groups
+
+    def _send_grad(self, param):
+        """Start the asynchronous copy of param.grad into its pinned staging buffer."""
+        self._stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self._stream):
+            self._stage[param].copy_(param.grad, non_blocking=True)
+        self._pending[param] = self._stream.record_event()
+
+    def _accumulate(self, param):
+        """Add a transferred gradient to the fp32 accumulator of the master."""
+        event = self._pending.pop(param, None)
+        if event is None:
+            return
+        event.synchronize()
+        host = self._host[param]
+        if param in self._accumulated:
+            host.grad.add_(self._stage[param].float())
+        else:
+            host.grad.copy_(self._stage[param])
+            self._accumulated.add(param)
+
+    def _offload_hook(self, param):
+        if param.grad is None:
+            return
+        self._accumulate(param)  # the staging buffer may still hold the previous backward pass
+        self._send_grad(param)
+        param.grad.record_stream(self._stream)
+        param.grad = None
+
+    def _clip(self):
+        device_grads = []
+        if self.device_optimizer is not None:
+            device_grads = [p.grad for g in self.device_optimizer.param_groups for p in g["params"] if p.grad is not None]
+        total = sum(float(self._host[param].grad.norm()) ** 2 for param in self._accumulated)
+        total += sum(float(grad.float().norm()) ** 2 for grad in device_grads)
+        norm = total**0.5
+        if norm > self.max_grad_norm:
+            scale = self.max_grad_norm / (norm + 1e-6)
+            for param in self._accumulated:
+                self._host[param].grad.mul_(scale)
+            for grad in device_grads:
+                grad.mul_(scale)
+        self.last_grad_norm = norm
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = closure() if closure is not None else None
+
+        if not self.offload_gradients:
+            for param in self._host:
+                if param.grad is not None:
+                    self._send_grad(param)
+        for param in list(self._pending):
+            self._accumulate(param)
+        if self.offload_gradients and self.max_grad_norm:
+            self._clip()
+
+        if self.device_optimizer is not None:
+            self.device_optimizer.step()
+
+        # A master without a gradient in this step must not move (weight decay, momentum): hide its accumulator
+        skipped = [host for param, host in self._host.items() if param not in self._accumulated]
+        saved = [host.grad for host in skipped]
+        for host in skipped:
+            host.grad = None
+        self.host_optimizer.step()
+        for host, grad in zip(skipped, saved):
+            host.grad = grad
+
+        for param in self._accumulated:
+            stage = self._stage[param]
+            stage.copy_(self._host[param])  # fp32 master -> bf16
+            with torch.cuda.stream(self._stream):
+                param.copy_(stage, non_blocking=True)
+        self._stream.synchronize()  # weights are on the GPU before the next forward pass
+        self._accumulated.clear()
+        return loss
+
+    def zero_grad(self, set_to_none: bool = True):
+        # CPU accumulators are overwritten by the first gradient of the next step
+        for param in self._host:
+            param.grad = None
+        if self.device_optimizer is not None:
+            self.device_optimizer.zero_grad(set_to_none=set_to_none)
+
+    def state_dict(self):
+        return {"device": self.device_optimizer.state_dict() if self.device_optimizer is not None else None}
+
+    def load_state_dict(self, state_dict):
+        if self.device_optimizer is not None and state_dict.get("device") is not None:
+            self.device_optimizer.load_state_dict(state_dict["device"])
+
+
 @dataclass
 class TrainingArguments(transformers.TrainingArguments):
     cache_dir: str | None = field(default=None)
@@ -301,6 +479,21 @@ class TrainingArguments(transformers.TrainingArguments):
         metadata={
             "help": "Save optimizer/scheduler state in checkpoints. Set False for large models to save disk space."
         },
+    )
+    save_trainable_only: bool = field(
+        default=False,
+        metadata={"help": "Checkpoints hold only the parameters that train (trainable.safetensors), e.g. LoRA."},
+    )
+    cpu_offload_optimizer: bool = field(
+        default=False,
+        metadata={
+            "help": "AdamW with fp32 master weights and state on the CPU for the bf16 parameters on the GPU "
+            "(see CPUOffloadAdamW); `optim` is ignored."
+        },
+    )
+    cpu_offload_gradients: bool = field(
+        default=False,
+        metadata={"help": "With cpu_offload_optimizer: move gradients to the CPU after every backward pass."},
     )
 
 
@@ -553,6 +746,19 @@ class Trainer(transformers.Trainer):
             print(f"An error occurred during prediction step: {e!s}")
             return (None, None, None)
 
+    def save_model(self, output_dir: str | None = None, _internal_call: bool = False) -> None:
+        if not (self.args.save_trainable_only and _internal_call):
+            return super().save_model(output_dir, _internal_call=_internal_call)
+        from safetensors.torch import save_file
+
+        os.makedirs(output_dir, exist_ok=True)
+        trainable = {
+            name: param.detach().cpu().contiguous()
+            for name, param in self.model.named_parameters()
+            if param.requires_grad
+        }
+        save_file(trainable, os.path.join(output_dir, "trainable.safetensors"))
+
     def _save_checkpoint(self, model, trial=None, **kwargs):
         super()._save_checkpoint(model, trial=trial, **kwargs)
         if not self.args.save_optimizer_state:
@@ -666,6 +872,19 @@ class Trainer(transformers.Trainer):
                     "eps": self.args.adam_epsilon,
                     "adamw_mode": True,
                 }
+
+            if self.args.cpu_offload_optimizer:
+                optimizer_cls = CPUOffloadAdamW
+                optimizer_kwargs = {
+                    "lr": self.args.learning_rate,
+                    "betas": (self.args.adam_beta1, self.args.adam_beta2),
+                    "eps": self.args.adam_epsilon,
+                    "offload_gradients": self.args.cpu_offload_gradients,
+                }
+                if self.args.cpu_offload_gradients:
+                    # the gradients leave the GPU during backward: the optimizer clips them on the CPU instead
+                    optimizer_kwargs["max_grad_norm"] = self.args.max_grad_norm
+                    self.args.max_grad_norm = 0.0
 
             self.optimizer = optimizer_cls(optimizer_grouped_parameters, **optimizer_kwargs)
 

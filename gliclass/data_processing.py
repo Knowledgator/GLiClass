@@ -141,6 +141,9 @@ class AugmentationConfig:
     # records that share no label with them, with every label negative.
     random_add_tasks_prob: float = 0.0
     max_added_tasks: int = 2
+    # Added tasks (descriptions + labels) may add at most this many characters to a record; None = no limit.
+    # Without a limit a short record can grow to max_length, which breaks length-grouped batching.
+    max_added_task_chars: int | None = None
     # A task loses its description.
     random_task_description_removal_prob: float = 0.0
 
@@ -284,6 +287,7 @@ class DataAugmenter:
         if not self.examples:
             return item
         used = set(record_labels(item))
+        budget = self.config.max_added_task_chars
         for _ in range(random.randint(1, max(1, self.config.max_added_tasks))):
             source = random.choice(self.examples)
             if "tasks" in source:
@@ -296,6 +300,10 @@ class DataAugmenter:
             labels = list(dict.fromkeys(source.get("all_labels", [])))
             if not labels or used & set(labels):
                 continue
+            if budget is not None:
+                budget -= len(str(description)) + sum(len(str(label)) for label in labels)
+                if budget < 0:
+                    break
             item["tasks"].append({"description": description, "all_labels": labels, "true_labels": []})
             used.update(labels)
         return item
