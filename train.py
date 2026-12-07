@@ -5,7 +5,7 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "true")
 import numpy as np
 import argparse
 import json
-import math
+
 
 from sklearn.metrics import precision_recall_fscore_support, accuracy_score
 import transformers
@@ -15,13 +15,22 @@ from packaging import version
 
 import random
 import torch
-from torch import nn
+
+# pytorch/pytorch#200406: the cuDNN SDPA backward returns NaN query gradients for head_dim 256 with an explicit
+# attention mask and short sequences (torch 2.14-2.15 with cuDNN 9.24-9.26 on Hopper / Blackwell). Qwen3.5 / Qwen4
+# attention layers (head_dim 256, boolean masks under SDPA) hit it whenever a micro-batch is padded to such a length,
+# and the NaN spreads to every trainable weight. SDPA then uses its memory-efficient kernel instead.
+# GLICLASS_ALLOW_CUDNN_SDPA=1 re-enables cuDNN attention once a fixed PyTorch is installed.
+if os.environ.get('GLICLASS_ALLOW_CUDNN_SDPA') != '1':
+    torch.backends.cuda.enable_cudnn_sdp(False)
+
 
 from gliclass import GLiClassModelConfig, GLiClassModel
-from gliclass.training import TrainingArguments, Trainer
-from gliclass.data_processing import DataCollatorWithPadding, GLiClassDataset, AugmentationConfig, TASK_TOKEN
-from gliclass.multimodal import get_tokenizer
-from gliclass.bidirectional import backward_gates
+from gliclass.data_processing import DataCollatorWithPadding, GLiClassDataset, AugmentationConfig
+from gliclass.multimodal import get_tokenizer, load_processor
+from gliclass.training import (LORA_TARGETS, Trainer, TrainingArguments, add_lora, add_task_token,
+                               cast_frozen_to_bf16, cast_trainable_to_bf16, check_added_tokens, freeze_decoder,
+                               freeze_ngram_embeddings, init_special_token_embeddings, merge_lora)
 
 class CustomTrainer(Trainer):
     """Trainer with weighted random sampling support."""
@@ -56,225 +65,6 @@ def log_encoder_backend(model):
         print('WARNING: USE_FLASHDEBERTA is set but the standard DebertaV2Model was loaded '
               '(is the flashdeberta package installed in this Python environment?).')
 
-SPECIAL_TOKEN_INIT_WORDS = {"<<LABEL>>": "label", "<<SEP>>": "text", "<<EXAMPLE>>": "example", "<<TASK>>": "task"}
-
-def init_special_token_embeddings(embeddings, text_tokenizer, new_ids, num_pretrained_rows):
-    """Initialize the rows of newly added special tokens from the embedding of a descriptive word.
-
-    Rows of new tokens are either mean-initialized by resize_token_embeddings or, when the backbone
-    has spare vocabulary rows (e.g. deberta-v2-xxlarge), left as never-trained pretrained rows that
-    look like [PAD]. Either way <<LABEL>>, <<SEP>> and <<EXAMPLE>> start nearly identical to each other
-    and with a much smaller norm than real tokens. Seeding each from a distinct word ("label", "text",
-    "example") and rescaling to the median norm of the pretrained vocabulary keeps them distinguishable.
-    """
-    weight = embeddings.weight
-    with torch.no_grad():
-        target_norm = weight[:num_pretrained_rows].float().norm(dim=-1).median()
-        for token, token_id in new_ids.items():
-            word = SPECIAL_TOKEN_INIT_WORDS.get(token, token.strip("<>").lower())
-            word_ids = [i for i in text_tokenizer(word, add_special_tokens=False)['input_ids']
-                        if i < num_pretrained_rows]
-            if not word_ids:
-                continue
-            vector = weight[word_ids].float().mean(dim=0)
-            weight[token_id] = (vector * target_norm / vector.norm()).to(weight.dtype)
-            print(f'Initialized {token} (id {token_id}) from "{word}" embedding, norm {target_norm:.3f}')
-
-def add_task_token(model, tokenizer):
-    """Give the model the <<TASK>> token of multi-task prompts (see gliclass.data_processing.format_labels).
-
-    A checkpoint trained without it gets one more embedding row, initialized like the other special tokens.
-    """
-    text_tokenizer = get_tokenizer(tokenizer)
-    if TASK_TOKEN not in text_tokenizer.get_vocab():
-        num_pretrained_rows = len(text_tokenizer)
-        text_tokenizer.add_tokens([TASK_TOKEN], special_tokens=True)
-        embeddings = model.resize_token_embeddings(len(text_tokenizer))
-        init_special_token_embeddings(embeddings, text_tokenizer,
-                                      {TASK_TOKEN: text_tokenizer.convert_tokens_to_ids(TASK_TOKEN)},
-                                      num_pretrained_rows)
-    model.config.task_token_index = text_tokenizer.convert_tokens_to_ids(TASK_TOKEN)
-    print(f'Multi-task prompts enabled: {TASK_TOKEN} is token {model.config.task_token_index}')
-
-
-def build_compat_processor(model_name, tokenizer_subfolder, max_image_tokens=1024):
-    """A standard Qwen-VL processor for a backbone whose own processor needs trust_remote_code (Qwen4): the
-    tokenizer of tokenizer_subfolder with the repository's image / video processors. Images are expanded as in the
-    original (<|vision_start|> + grid // merge_size**2 x <|image_pad|> + <|vision_end|>)."""
-    from transformers import AutoImageProcessor, AutoVideoProcessor, Qwen3VLProcessor
-
-    tokenizer = AutoTokenizer.from_pretrained(model_name, subfolder=tokenizer_subfolder)
-    image_processor = AutoImageProcessor.from_pretrained(model_name)
-    # larger images are downscaled to at most max_image_tokens tokens (one token = merge_size**2 patches)
-    token_pixels = (image_processor.patch_size * image_processor.merge_size) ** 2
-    image_processor.size = {**dict(image_processor.size), 'longest_edge': max_image_tokens * token_pixels}
-    return Qwen3VLProcessor(
-        image_processor=image_processor,
-        tokenizer=tokenizer,
-        video_processor=AutoVideoProcessor.from_pretrained(model_name),
-        chat_template=tokenizer.chat_template,
-    )
-
-
-def freeze_decoder(model, train_last_layers=None):
-    """decoder-kv: freeze the decoder backbone, train only the scorer.
-
-    Without train_last_layers the rows of the special tokens (<<LABEL>>, <<SEP>>, <<EXAMPLE>>) are new, so they
-    stay trainable: their gradients pass through a row mask and the embedding matrix is kept out of weight decay,
-    so every pretrained row stays exactly as loaded.
-
-    With train_last_layers (a fraction) the last layers of the decoder and its final norm train too. The input of
-    the first trainable layer is detached, so the backward pass stops there instead of running through all frozen
-    layers; the special token rows then stay at their initial values.
-    """
-    decoder = getattr(model.model, 'decoder_model', None)
-    if decoder is None:
-        raise ValueError('--freeze_decoder / --train_last_layers require --architecture_type decoder-kv')
-    decoder.requires_grad_(False)
-    # the gates of the right-to-left linear-attention passes are new parameters: a frozen backbone still learns
-    # how much of them to use (see gliclass.bidirectional)
-    for gate in backward_gates(decoder):
-        gate.requires_grad_(True)
-
-    if train_last_layers is not None:
-        if not 0 < train_last_layers <= 1:
-            raise ValueError(f'--train_last_layers must be in (0, 1], got {train_last_layers}')
-        text_model = getattr(decoder, 'language_model', decoder)
-        layers = text_model.layers
-        num_trainable = math.ceil(train_last_layers * len(layers))
-        first_trainable = len(layers) - num_trainable
-        for layer in layers[first_trainable:]:
-            layer.requires_grad_(True)
-        if getattr(text_model, 'norm', None) is not None:
-            text_model.norm.requires_grad_(True)
-
-        # gradient checkpointing makes the embedding output require grad (enable_input_require_grads),
-        # which would otherwise backpropagate through all frozen layers for nothing
-        def detach_hidden_states(_module, args, kwargs):
-            if args:
-                return (args[0].detach(), *args[1:]), kwargs
-            return args, {**kwargs, 'hidden_states': kwargs['hidden_states'].detach()}
-
-        layers[first_trainable].register_forward_pre_hook(detach_hidden_states, with_kwargs=True)
-        trainable = sum(param.numel() for param in model.parameters() if param.requires_grad)
-        total = sum(param.numel() for param in model.parameters())
-        print(f'Decoder frozen except its last {num_trainable} of {len(layers)} layers '
-              f'(layers {first_trainable}-{len(layers) - 1}) and final norm: '
-              f'{trainable / 1e6:.1f}M of {total / 1e6:.1f}M parameters receive gradients')
-        return
-
-    config = model.config
-    special_ids = sorted({index for index in (config.class_token_index, config.text_token_index,
-                                              config.example_token_index, getattr(config, 'sep_token_index', None),
-                                              getattr(config, 'task_token_index', None))
-                          if index is not None and index >= 0})
-    embeddings = decoder.get_input_embeddings().weight
-    special_ids = [index for index in special_ids if index < embeddings.shape[0]]
-    if special_ids:
-        mask = torch.zeros(embeddings.shape[0], 1, device=embeddings.device, dtype=embeddings.dtype)
-        mask[special_ids] = 1.0
-        embeddings.requires_grad_(True)
-        embeddings.register_hook(lambda grad: grad * mask.to(grad.device, grad.dtype))
-        model.no_weight_decay_param_names = {name for name, param in model.named_parameters() if param is embeddings}
-
-    trainable = sum(param.numel() for param in model.parameters() if param.requires_grad and param is not embeddings)
-    trainable += len(special_ids) * embeddings.shape[1]
-    total = sum(param.numel() for param in model.parameters())
-    print(f'Decoder frozen (special token rows {special_ids} stay trainable): '
-          f'{trainable / 1e6:.1f}M of {total / 1e6:.1f}M parameters receive gradients')
-
-# attention, linear-attention and dense MLP projections of the Qwen backbones (MoE: the shared expert). The routed
-# MoE experts are 3D parameters, not nn.Linear modules, and get no adapters.
-LORA_TARGETS = (r'.*\.(self_attn\.(q|k|v|o)_proj|linear_attn\.(in_proj_qkv|in_proj_z|out_proj)'
-                r'|mlp\.(shared_expert\.)?(gate|up|down)_proj)')
-
-
-def add_lora(model, rank, alpha=None, dropout=0.0, targets=LORA_TARGETS, bf16=False):
-    """decoder-kv: freeze the decoder and train LoRA adapters on its linear layers (plus the scorer and, as with
-    --freeze_decoder, the rows of the special tokens). With bf16 the frozen base weights are stored in bf16."""
-    from peft import LoraConfig, inject_adapter_in_model
-
-    decoder = getattr(model.model, 'decoder_model', None)
-    if decoder is None:
-        raise ValueError('--lora_rank requires --architecture_type decoder-kv')
-    inject_adapter_in_model(LoraConfig(r=rank, lora_alpha=alpha or 2 * rank, lora_dropout=dropout,
-                                       target_modules=targets), decoder)
-    freeze_decoder(model)
-    lora = [param for name, param in decoder.named_parameters() if 'lora_' in name]
-    if not lora:
-        raise ValueError(f'--lora_targets matched no linear layer of the decoder: {targets}')
-    for param in lora:
-        param.requires_grad_(True)
-    if bf16:
-        cast_frozen_to_bf16(model)
-    print(f'LoRA rank {rank}: {sum(p.numel() for p in lora) / 1e6:.1f}M adapter parameters on {len(lora) // 2} layers')
-
-
-def merge_lora(model):
-    """Fold the adapters into their layers (stored in fp32, so that small updates survive) and drop the adapters."""
-    from peft.tuners.lora import LoraLayer
-
-    decoder = model.model.decoder_model
-    merged = 0
-    for name, module in list(decoder.named_modules()):
-        if isinstance(module, LoraLayer):
-            base = module.get_base_layer().to(torch.float32)
-            module.merge()
-            parent = decoder.get_submodule(name.rpartition('.')[0]) if '.' in name else decoder
-            setattr(parent, name.rpartition('.')[2], base)
-            merged += 1
-    print(f'Merged {merged} LoRA adapters into the decoder')
-
-
-def freeze_ngram_embeddings(model, bf16=False):
-    """Freeze n-gram embedding tables, e.g. Qwen4-MoE's per-layer-embedding (PLE) table (20.5B parameters, 41 GB in
-    bf16, for Qwen4-35B-A3B). Only the table itself is frozen: the PLE projections, conv and norms keep training if
-    their layer does. With bf16 the frozen tables are stored in bf16 (frozen weights never need fp32).
-    """
-    tables = [module for name, module in model.named_modules() if name.endswith('ngram_embedding')]
-    if not tables:
-        print('WARNING: --freeze_ngram_embeddings: the model has no n-gram embedding table')
-        return
-    params = 0
-    for module in tables:
-        module.requires_grad_(False)
-        if bf16:
-            module.to(torch.bfloat16)
-        params += sum(param.numel() for param in module.parameters())
-    print(f'Frozen {len(tables)} n-gram embedding table(s): {params / 1e9:.2f}B parameters'
-          + (' (stored in bf16)' if bf16 else ''))
-
-
-def cast_trainable_to_bf16(model, minimal_size=4096):
-    """Store the large trainable decoder weights (linear, embedding, MoE experts) in bf16 for --cpu_offload_optimizer,
-    which keeps their fp32 master copies on the CPU. Norms, convolutions and small tensors stay fp32 on the GPU."""
-    decoder = model.model.decoder_model
-    cast = 0
-    for module in decoder.modules():
-        if isinstance(module, (nn.Linear, nn.Embedding)) or type(module).__name__.endswith('Experts'):
-            for param in module.parameters(recurse=False):
-                if param.requires_grad and param.dtype == torch.float32 and param.numel() >= minimal_size:
-                    param.data = param.data.to(torch.bfloat16)
-                    cast += param.numel()
-    print(f'Trainable decoder weights stored in bf16 on the GPU: {cast / 1e9:.2f}B parameters ({cast * 2 / 1e9:.1f} GB)')
-
-
-def cast_frozen_to_bf16(model):
-    """Store frozen decoder linear / embedding weights in bf16.
-
-    Under bf16 autocast every fp32 weight is cast to bf16 on each forward (twice with checkpoint recompute);
-    frozen weights never need fp32. Norms, convolutions, small fp32 parameters and trainable layers stay fp32.
-    """
-    decoder = model.model.decoder_model
-    saved = 0
-    for module in decoder.modules():
-        # MoE experts (e.g. Qwen4-MoE) keep their weights as 3D nn.Parameters instead of nn.Linear modules
-        is_experts = type(module).__name__.endswith('Experts')
-        if (isinstance(module, (nn.Linear, nn.Embedding)) or is_experts) and not any(
-                p.requires_grad for p in module.parameters()):
-            saved += sum(p.numel() for p in module.parameters() if p.dtype == torch.float32) * 2
-            module.to(torch.bfloat16)
-    print(f'Frozen decoder weights stored in bf16: {saved / 1e9:.1f} GB saved')
 
 def compute_metrics(p, problem_type='multi_label_classification'):
     """Compute evaluation metrics.
@@ -406,13 +196,9 @@ def main(args):
         tokenizer_class = AutoProcessor if model.config.multimodal else AutoTokenizer
         tokenizer = tokenizer_class.from_pretrained(args.model_name)
     else:
-        tokenizer_class = AutoProcessor if args.multimodal else AutoTokenizer
-        tokenizer_kwargs = {'subfolder': args.tokenizer_subfolder} if args.tokenizer_subfolder else {}
-        if args.multimodal and args.tokenizer_subfolder:
-            tokenizer = build_compat_processor(args.encoder_model_name, args.tokenizer_subfolder,
-                                               args.max_image_tokens)
-        else:
-            tokenizer = tokenizer_class.from_pretrained(args.encoder_model_name, **tokenizer_kwargs)
+        tokenizer = load_processor(args.encoder_model_name, multimodal=args.multimodal,
+                                   tokenizer_subfolder=args.tokenizer_subfolder,
+                                   max_image_tokens=args.max_image_tokens)
         text_tokenizer = get_tokenizer(tokenizer)
         encoder_config = AutoConfig.from_pretrained(args.encoder_model_name)
 
@@ -464,6 +250,7 @@ def main(args):
             num_pretrained_rows = len(text_tokenizer)
             added = [word for word in new_words if word not in text_tokenizer.get_vocab()]
             text_tokenizer.add_tokens(new_words, special_tokens=True)
+            check_added_tokens(text_tokenizer, new_words)
             embeddings = model.resize_token_embeddings(len(text_tokenizer))
             init_special_token_embeddings(embeddings, text_tokenizer,
                                           {word: text_tokenizer.convert_tokens_to_ids(word) for word in added},
@@ -699,8 +486,8 @@ if __name__ == '__main__':
     parser.add_argument('--encoder_model_name', type=str, default='microsoft/deberta-v3-small',
                         help='Encoder model name')
     parser.add_argument('--tokenizer_subfolder', type=str, default=None,
-                        help='Load the encoder tokenizer from this subfolder of encoder_model_name, e.g. '
-                             'tokenizer-compat for Qwen4 (its main tokenizer needs trust_remote_code)')
+                        help='Load the encoder tokenizer from this subfolder of encoder_model_name. Default: '
+                             'tokenizer-compat when the main tokenizer needs trust_remote_code (Qwen4), else the root')
     parser.add_argument('--label_model_name', type=str, default="BAAI/bge-small-en-v1.5",
                         help='Label model name')
     
@@ -791,8 +578,9 @@ if __name__ == '__main__':
                              'to fit larger backbones in memory')
     parser.add_argument('--optim_args', type=str, default=None,
                         help='extra optimizer args as "k1=v1,k2=v2", e.g. block_size=256 for adamw_torch_4bit')
-    parser.add_argument('--max_image_tokens', type=int, default=1024,
-                        help='--multimodal with --tokenizer_subfolder: larger images are downscaled to this many tokens')
+    parser.add_argument('--max_image_tokens', type=int, default=None,
+                        help='--multimodal (Qwen-VL style backbones): larger images are downscaled to at most this '
+                             'many image tokens (default: the backbone\'s own limit, 16384 for Qwen4)')
     parser.add_argument('--lora_rank', type=int, default=None,
                         help='decoder-kv: freeze the decoder and train LoRA adapters of this rank on its linear '
                              'layers (learning rate: --encoder_lr). Checkpoints hold only the trainable weights '
