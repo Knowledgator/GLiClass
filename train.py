@@ -17,7 +17,7 @@ from torch import nn
 
 from gliclass import GLiClassModelConfig, GLiClassModel
 from gliclass.training import TrainingArguments, Trainer
-from gliclass.data_processing import DataCollatorWithPadding, GLiClassDataset, AugmentationConfig
+from gliclass.data_processing import DataCollatorWithPadding, GLiClassDataset, AugmentationConfig, TASK_TOKEN
 from gliclass.multimodal import get_tokenizer
 
 class CustomTrainer(Trainer):
@@ -53,7 +53,7 @@ def log_encoder_backend(model):
         print('WARNING: USE_FLASHDEBERTA is set but the standard DebertaV2Model was loaded '
               '(is the flashdeberta package installed in this Python environment?).')
 
-SPECIAL_TOKEN_INIT_WORDS = {"<<LABEL>>": "label", "<<SEP>>": "text", "<<EXAMPLE>>": "example"}
+SPECIAL_TOKEN_INIT_WORDS = {"<<LABEL>>": "label", "<<SEP>>": "text", "<<EXAMPLE>>": "example", "<<TASK>>": "task"}
 
 def init_special_token_embeddings(embeddings, text_tokenizer, new_ids, num_pretrained_rows):
     """Initialize the rows of newly added special tokens from the embedding of a descriptive word.
@@ -76,6 +76,23 @@ def init_special_token_embeddings(embeddings, text_tokenizer, new_ids, num_pretr
             vector = weight[word_ids].float().mean(dim=0)
             weight[token_id] = (vector * target_norm / vector.norm()).to(weight.dtype)
             print(f'Initialized {token} (id {token_id}) from "{word}" embedding, norm {target_norm:.3f}')
+
+def add_task_token(model, tokenizer):
+    """Give the model the <<TASK>> token of multi-task prompts (see gliclass.data_processing.format_labels).
+
+    A checkpoint trained without it gets one more embedding row, initialized like the other special tokens.
+    """
+    text_tokenizer = get_tokenizer(tokenizer)
+    if TASK_TOKEN not in text_tokenizer.get_vocab():
+        num_pretrained_rows = len(text_tokenizer)
+        text_tokenizer.add_tokens([TASK_TOKEN], special_tokens=True)
+        embeddings = model.resize_token_embeddings(len(text_tokenizer))
+        init_special_token_embeddings(embeddings, text_tokenizer,
+                                      {TASK_TOKEN: text_tokenizer.convert_tokens_to_ids(TASK_TOKEN)},
+                                      num_pretrained_rows)
+    model.config.task_token_index = text_tokenizer.convert_tokens_to_ids(TASK_TOKEN)
+    print(f'Multi-task prompts enabled: {TASK_TOKEN} is token {model.config.task_token_index}')
+
 
 def freeze_decoder(model, train_last_layers=None):
     """decoder-kv: freeze the decoder backbone, train only the scorer.
@@ -122,7 +139,8 @@ def freeze_decoder(model, train_last_layers=None):
 
     config = model.config
     special_ids = sorted({index for index in (config.class_token_index, config.text_token_index,
-                                              config.example_token_index, getattr(config, 'sep_token_index', None))
+                                              config.example_token_index, getattr(config, 'sep_token_index', None),
+                                              getattr(config, 'task_token_index', None))
                           if index is not None and index >= 0})
     embeddings = decoder.get_input_embeddings().weight
     special_ids = [index for index in special_ids if index < embeddings.shape[0]]
@@ -320,6 +338,14 @@ def main(args):
                                           {word: text_tokenizer.convert_tokens_to_ids(word) for word in added},
                                           num_pretrained_rows)
 
+    if args.multi_task:
+        if model.config.architecture_type not in {'uni-encoder', 'encoder-decoder', 'decoder-kv'}:
+            raise ValueError('--multi_task needs a uni-encoder, encoder-decoder or decoder-kv model')
+        if args.problem_type != 'multi_label_classification':
+            raise ValueError('--multi_task needs --problem_type multi_label_classification: the labels of every '
+                             'task are trained per label, single-label tasks are decided at inference')
+        add_task_token(model, tokenizer)
+
     model.to(device)
     log_encoder_backend(model)
     if args.freeze_decoder or args.train_last_layers is not None:
@@ -341,6 +367,8 @@ def main(args):
     if not multimodal:
         data = filter_text_only(data, 'training data')
     print(f'Dataset size: {len(data)}')
+    if not args.multi_task and any('tasks' in example for example in data):
+        raise ValueError('The training data has records with "tasks"; pass --multi_task to train multi-task prompts')
     
     random.shuffle(data)    
     print('Dataset is shuffled...')
@@ -368,7 +396,11 @@ def main(args):
         random_add_description_prob=args.random_add_description_prob,
         random_add_synonyms_prob=args.random_add_synonyms_prob,
         random_add_examples_prob=args.random_add_examples_prob,
-        max_num_examples=args.max_num_examples
+        max_num_examples=args.max_num_examples,
+        random_task_format_prob=args.random_task_format_prob if args.multi_task else 0.0,
+        random_add_tasks_prob=args.random_add_tasks_prob if args.multi_task else 0.0,
+        max_added_tasks=args.max_added_tasks,
+        random_task_description_removal_prob=args.random_task_description_removal_prob,
     )
     
     if args.labels_desc_path is not None:
@@ -625,6 +657,17 @@ if __name__ == '__main__':
     parser.add_argument('--random_add_description_prob', type=float, default=0.05)
     parser.add_argument('--random_add_synonyms_prob', type=float, default=0.05)
     parser.add_argument('--random_add_examples_prob', type=float, default=0.1)
+    parser.add_argument('--multi_task', action='store_true',
+                        help='Train multi-task prompts: adds the <<TASK>> token and accepts records with '
+                             '"tasks": [{"description", "all_labels", "true_labels"}, ...]')
+    parser.add_argument('--random_task_format_prob', type=float, default=0.3,
+                        help='With --multi_task and augmentation: a flat record becomes a one-task record '
+                             '(its prompt is the task description)')
+    parser.add_argument('--random_add_tasks_prob', type=float, default=0.3,
+                        help='With --multi_task and augmentation: a task record gets the label sets of other '
+                             'records as extra, all-negative tasks')
+    parser.add_argument('--max_added_tasks', type=int, default=2)
+    parser.add_argument('--random_task_description_removal_prob', type=float, default=0.1)
     parser.add_argument('--max_num_examples', type=int, default=5)
 
 
