@@ -30,6 +30,8 @@ class GLiClassModelConfig(PretrainedConfig):
         text_token_index=-1,
         example_token_index=-1,
         task_token_index=-1,
+        bidirectional_decoder=False,
+        bidirectional_linear_attention=False,
         ignore_index=-100,
         hidden_size=None,
         projector_hidden_act="gelu",
@@ -117,6 +119,11 @@ class GLiClassModelConfig(PretrainedConfig):
         # Multi-modal backbones have a composite config; text attributes live in its text config
         text_config = self.encoder_config.get_text_config()
 
+        # save_pretrained / from_pretrained run the backbone's weight conversions on the whole GLiClass model
+        # and read their settings from its config: Qwen4-MoE stores its n-gram embedding in this many shards
+        if hasattr(text_config, "split_ngram_parts"):
+            self.split_ngram_parts = text_config.split_ngram_parts
+
         # EmbeddingGemma 2 ends with embedding_projection (hidden_size -> embedding_dim), a head meant for
         # mean pooling + L2 normalization that scales token states ~30x; fed to the scorer, it blows up the
         # gradients. By default the scorer reads the final-norm states instead. Older checkpoints were trained
@@ -155,6 +162,14 @@ class GLiClassModelConfig(PretrainedConfig):
 
         # <<TASK>> opens a task block of a multi-task prompt; -1: the checkpoint has no such token
         self.task_token_index = task_token_index
+
+        # decoder-kv with a Qwen3 / Qwen3.5 (3.8) / Qwen4 backbone: attention layers see the whole sequence
+        # instead of a causal prefix (see gliclass.bidirectional). The backbone then has no KV cache, so the
+        # sequence is encoded in one pass and streaming is not available.
+        self.bidirectional_decoder = bidirectional_decoder
+        # ... and the linear-attention layers of the hybrid backbones also run right-to-left, added through
+        # a per-layer gate that starts at zero
+        self.bidirectional_linear_attention = bidirectional_linear_attention
 
         self.ignore_index = ignore_index
         self.projector_hidden_act = projector_hidden_act

@@ -1028,20 +1028,25 @@ class GLiClassDecoderKV(nn.Module):
             config.encoder_config = AutoConfig.from_pretrained(config.encoder_model_name)
 
         config_name = config.encoder_config.__class__.__name__
-        # EmbeddingGemma 2 is a bidirectional encoder without a KV cache: the whole sequence is encoded in one pass
-        self.bidirectional = config_name == "EmbeddingGemma2Config"
+        # EmbeddingGemma 2 is a bidirectional encoder; the causal Qwen backbones become bidirectional with
+        # config.bidirectional_decoder. Either way there is no KV cache: the whole sequence is encoded in one pass
+        self.is_encoder = config_name == "EmbeddingGemma2Config"
+        bidirectional_decoder = bool(getattr(config, "bidirectional_decoder", False)) and not self.is_encoder
+        self.bidirectional = self.is_encoder or bidirectional_decoder
 
         if getattr(config, "multimodal", False):
             # Base multi-modal model (no LM head): encodes images / audio and merges them into the sequence
             if config_name == "Qwen3_5Config":
                 from transformers.models.qwen3_5 import Qwen3_5Model as ModelClass
+            elif config_name == "Qwen4MoeConfig":
+                from transformers.models.qwen4_moe import Qwen4MoeModel as ModelClass
             elif config_name == "Gemma4Config":
                 from transformers.models.gemma4 import Gemma4Model as ModelClass
             elif config_name == "EmbeddingGemma2Config":
                 from transformers.models.embedding_gemma2 import EmbeddingGemma2Model as ModelClass
             else:
                 raise ValueError(
-                    f"multimodal decoder-kv requires Qwen3.5, Gemma 4 or EmbeddingGemma 2. Got: {config_name}"
+                    f"multimodal decoder-kv requires Qwen3.5, Qwen4-MoE, Gemma 4 or EmbeddingGemma 2. Got: {config_name}"
                 )
         elif config_name == "EmbeddingGemma2Config":
             from transformers.models.embedding_gemma2 import EmbeddingGemma2Model as ModelClass
@@ -1058,14 +1063,25 @@ class GLiClassDecoderKV(nn.Module):
 
             ModelClass = Qwen3_5TextModel
             config.encoder_config = config.encoder_config.text_config
+        elif config_name == "Qwen4MoeTextConfig":
+            from transformers.models.qwen4_moe import Qwen4MoeTextModel
+
+            ModelClass = Qwen4MoeTextModel
+        elif config_name == "Qwen4MoeConfig":
+            from transformers.models.qwen4_moe import Qwen4MoeTextModel
+
+            ModelClass = Qwen4MoeTextModel
+            config.encoder_config = config.encoder_config.text_config
         elif config_name == "Qwen3Config":
             from transformers import Qwen3Model
 
             ModelClass = Qwen3Model
         else:
-            raise ValueError(f"decoder-kv architecture requires Qwen3, Qwen3.5 or EmbeddingGemma 2. Got: {config_name}")
+            raise ValueError(
+                f"decoder-kv architecture requires Qwen3, Qwen3.5, Qwen4-MoE or EmbeddingGemma 2. Got: {config_name}"
+            )
 
-        if from_pretrained and self.bidirectional:
+        if from_pretrained and self.is_encoder:
             # pass the config so a text-only one (no vision / audio config) skips the media towers
             self.decoder_model = ModelClass.from_pretrained(config.encoder_model_name, config=config.encoder_config)
         elif from_pretrained:
@@ -1075,7 +1091,20 @@ class GLiClassDecoderKV(nn.Module):
             # multi-modal backbones build their sub-models in the config's dtype (e.g. bf16); match the scorer
             self.decoder_model.to(torch.get_default_dtype())
 
-        if self.bidirectional and not getattr(config, "use_embedding_projection", True):
+        # Optional attention kernel for the backbone, e.g. GLICLASS_DECODER_ATTN=flash_attention_4 (Blackwell)
+        decoder_attn = os.environ.get("GLICLASS_DECODER_ATTN")
+        if decoder_attn and hasattr(self.decoder_model, "set_attn_implementation"):
+            self.decoder_model.set_attn_implementation(decoder_attn)
+            print(f"Decoder attention implementation: {decoder_attn}")
+
+        if bidirectional_decoder:
+            from .bidirectional import enable_bidirectional_attention
+
+            enable_bidirectional_attention(
+                self.decoder_model, linear_attention=bool(getattr(config, "bidirectional_linear_attention", False))
+            )
+
+        if self.is_encoder and not getattr(config, "use_embedding_projection", True):
             # scorer reads the final-norm hidden states (see GLiClassModelConfig.use_embedding_projection)
             text_model = getattr(self.decoder_model, "language_model", self.decoder_model)
             text_model.embedding_projection = nn.Identity()
@@ -1313,7 +1342,7 @@ class GLiClassDecoderKV(nn.Module):
     def _require_kv_cache(self):
         if self.bidirectional:
             raise ValueError(
-                f"{type(self.decoder_model).__name__} is a bidirectional encoder without a KV cache; "
+                f"{type(self.decoder_model).__name__} runs bidirectionally here and has no KV cache; "
                 "use the classic (non-streaming) decoder-kv pipeline."
             )
 
@@ -1431,8 +1460,9 @@ class GLiClassDecoderKV(nn.Module):
         if self.bidirectional:
             if past_key_values is not None or use_cache:
                 self._require_kv_cache()
-            # media positions come from the placeholder token ids; padding mm_token_type_ids are not accepted
-            kwargs.pop("mm_token_type_ids", None)
+            if self.is_encoder:
+                # media positions come from the placeholder token ids; padding mm_token_type_ids are not accepted
+                kwargs.pop("mm_token_type_ids", None)
             cache_kwargs = {}
         else:
             cache_kwargs = {"past_key_values": past_key_values, "use_cache": use_cache}
