@@ -1344,47 +1344,82 @@ def freeze_decoder(model, train_last_layers=None):
           f'{trainable / 1e6:.1f}M of {total / 1e6:.1f}M parameters receive gradients')
 
 # attention, linear-attention and dense MLP projections of the Qwen backbones (MoE: the shared expert). The routed
-# MoE experts are 3D parameters, not nn.Linear modules, and get no adapters.
+# MoE experts are 3D parameters, not nn.Linear modules: they get adapters only with add_lora(expert_rank=...).
 LORA_TARGETS = (r'.*\.(self_attn\.(q|k|v|o)_proj|linear_attn\.(in_proj_qkv|in_proj_z|out_proj)'
                 r'|mlp\.(shared_expert\.)?(gate|up|down)_proj)')
+# the 3D weights of the routed experts (e.g. Qwen4-MoE: 256 experts per layer, 8 active per token)
+LORA_EXPERT_PARAMETERS = ('mlp.experts.gate_up_proj', 'mlp.experts.down_proj')
+# rank_pattern / alpha_pattern key: PEFT matches it against the full parameter name, e.g. layers.0.mlp.experts.down_proj
+EXPERT_KEY = r'mlp\.experts\.(gate_up_proj|down_proj)'
 
 
-def add_lora(model, rank, alpha=None, dropout=0.0, targets=LORA_TARGETS, bf16=False):
+def add_lora(model, rank, alpha=None, dropout=0.0, targets=LORA_TARGETS, bf16=False, expert_rank=None,
+             expert_alpha=None):
     """decoder-kv: freeze the decoder and train LoRA adapters on its linear layers (plus the scorer and, as with
     --freeze_decoder, the rows of the special tokens). With bf16 the frozen base weights are stored in bf16.
+
+    With expert_rank the routed MoE experts get adapters as well: every expert has its own rank-expert_rank pair on
+    its gate_up_proj and down_proj (PEFT target_parameters). Without them the adapters of an MoE backbone only reach
+    the shared expert, a small share of the MLP each token runs through (Qwen4-35B-A3B: 1 of 9 experts).
     """
     from peft import LoraConfig, inject_adapter_in_model
 
     decoder = getattr(model.model, 'decoder_model', None)
     if decoder is None:
         raise ValueError('--lora_rank requires --architecture_type decoder-kv')
+    expert_kwargs = {}
+    if expert_rank:
+        if dropout:
+            raise ValueError('--lora_expert_rank needs --lora_dropout 0 (PEFT expert adapters have no dropout)')
+        has_experts = [name for name, _ in decoder.named_parameters()
+                       if any(name.endswith(p) for p in LORA_EXPERT_PARAMETERS)]
+        if not has_experts:
+            raise ValueError(f'--lora_expert_rank: the decoder has no routed expert weights {LORA_EXPERT_PARAMETERS}')
+        expert_kwargs = dict(target_parameters=list(LORA_EXPERT_PARAMETERS),
+                             rank_pattern={EXPERT_KEY: expert_rank},
+                             alpha_pattern={EXPERT_KEY: expert_alpha or 2 * expert_rank})
     inject_adapter_in_model(LoraConfig(r=rank, lora_alpha=alpha or 2 * rank, lora_dropout=dropout,
-                                       target_modules=targets), decoder)
+                                       target_modules=targets, **expert_kwargs), decoder)
     freeze_decoder(model)
-    lora = [param for name, param in decoder.named_parameters() if 'lora_' in name]
+    lora = {name: param for name, param in decoder.named_parameters() if 'lora_' in name}
     if not lora:
         raise ValueError(f'--lora_targets matched no linear layer of the decoder: {targets}')
-    for param in lora:
+    for param in lora.values():
         param.requires_grad_(True)
     if bf16:
         cast_frozen_to_bf16(model)
-    adapter_params = sum(p.numel() for p in lora) / 1e6
-    print(f'LoRA rank {rank}: {adapter_params:.1f}M adapter parameters on {len(lora) // 2} layers')
+    expert = {name: param for name, param in lora.items() if '.mlp.experts.' in name}
+    linear_params = sum(p.numel() for name, p in lora.items() if name not in expert) / 1e6
+    print(f'LoRA rank {rank}: {linear_params:.1f}M adapter parameters on {(len(lora) - len(expert)) // 2} layers')
+    if expert:
+        print(f'LoRA expert rank {expert_rank}: {sum(p.numel() for p in expert.values()) / 1e6:.1f}M adapter '
+              f'parameters on {len(expert) // 2} routed-expert weights')
 
 
 def merge_lora(model):
-    """Fold the adapters into their layers (stored in fp32, so that small updates survive) and drop the adapters."""
+    """Fold the adapters into their layers (stored in fp32, so that small updates survive) and drop the adapters.
+
+    The routed-expert adapters are nested: the wrapper of down_proj wraps the one of gate_up_proj, which wraps the
+    experts module. Each chain is merged from the outside in and replaced by the experts module.
+    """
     from peft.tuners.lora import LoraLayer
 
     decoder = model.model.decoder_model
+    outermost = []  # (parent, attribute, wrapper); inner wrappers of a chain are merged with their outermost one
+    for name, module in decoder.named_modules():
+        parent_name, _, child_name = name.rpartition('.')
+        parent = decoder.get_submodule(parent_name) if parent_name else decoder
+        if isinstance(module, LoraLayer) and not isinstance(parent, LoraLayer):
+            outermost.append((parent, child_name, module))
     merged = 0
-    for name, module in list(decoder.named_modules()):
-        if isinstance(module, LoraLayer):
-            base = module.get_base_layer().to(torch.float32)
-            module.merge()
-            parent = decoder.get_submodule(name.rpartition('.')[0]) if '.' in name else decoder
-            setattr(parent, name.rpartition('.')[2], base)
+    for parent, child_name, module in outermost:
+        base = module.get_base_layer().to(torch.float32)
+        layer = module
+        while isinstance(layer, LoraLayer):
+            layer.merge()
             merged += 1
+            layer = layer.base_layer
+        setattr(parent, child_name, base)
     print(f'Merged {merged} LoRA adapters into the decoder')
 
 

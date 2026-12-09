@@ -181,6 +181,8 @@ def recurrent_kwargs(args):
 
 
 def main(args):
+    if args.seed is not None:
+        transformers.set_seed(args.seed)  # the same initial scorer / adapter weights in every run
     device = torch.device('cuda:0') if torch.cuda.is_available() else torch.device('cpu')
 
     # Load or create model
@@ -270,7 +272,8 @@ def main(args):
         if args.train_last_layers is not None and args.bf16:
             cast_frozen_to_bf16(model)
     if args.lora_rank:
-        add_lora(model, args.lora_rank, args.lora_alpha, args.lora_dropout, args.lora_targets, bf16=args.bf16)
+        add_lora(model, args.lora_rank, args.lora_alpha, args.lora_dropout, args.lora_targets, bf16=args.bf16,
+                 expert_rank=args.lora_expert_rank, expert_alpha=args.lora_expert_alpha)
         if args.trainable_weights:
             from safetensors.torch import load_file
             missing, unexpected = model.load_state_dict(load_file(args.trainable_weights), strict=False)
@@ -305,7 +308,10 @@ def main(args):
     if not args.multi_task and any('tasks' in example for example in data):
         raise ValueError('The training data has records with "tasks"; pass --multi_task to train multi-task prompts')
     
-    random.shuffle(data)    
+    if args.seed is not None:
+        # the same data order (and augmentation draws) in every run, e.g. to compare two settings
+        random.seed(args.seed)
+    random.shuffle(data)
     print('Dataset is shuffled...')
 
     if args.val_data_path is not None:
@@ -412,6 +418,7 @@ def main(args):
         per_device_eval_batch_size=args.batch_size,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         num_train_epochs=args.num_epochs,
+        max_steps=args.max_steps,
         save_steps=args.save_steps,
         save_total_limit=args.save_total_limit,
         save_only_model=args.save_only_model,
@@ -565,6 +572,11 @@ if __name__ == '__main__':
 
     # Training arguments
     parser.add_argument('--num_epochs', type=int, default=3)
+    parser.add_argument('--max_steps', type=int, default=-1,
+                        help='stop after this many optimizer steps (overrides --num_epochs; the schedule follows it)')
+    parser.add_argument('--seed', type=int, default=None,
+                        help='seed the data shuffle and augmentation, so runs with different settings see the same '
+                             'records in the same order')
     parser.add_argument('--batch_size', type=int, default=8)
     parser.add_argument('--gradient_accumulation_steps', type=int, default=1)
     parser.add_argument('--encoder_lr', type=float, default=2e-5)
@@ -589,6 +601,12 @@ if __name__ == '__main__':
     parser.add_argument('--lora_dropout', type=float, default=0.0)
     parser.add_argument('--lora_targets', type=str, default=LORA_TARGETS,
                         help='regex (full match) on decoder module names that get adapters')
+    parser.add_argument('--lora_expert_rank', type=int, default=None,
+                        help='with --lora_rank on an MoE backbone (e.g. Qwen4-MoE): also train adapters of this rank '
+                             'on every routed expert (gate_up_proj, down_proj); otherwise only the shared expert of '
+                             'the MLP gets adapters')
+    parser.add_argument('--lora_expert_alpha', type=float, default=None,
+                        help='LoRA scaling of the expert adapters (default: 2 * --lora_expert_rank)')
     parser.add_argument('--trainable_weights', type=str, default=None,
                         help='with --lora_rank: load a checkpoint\'s trainable.safetensors before training')
     parser.add_argument('--cpu_offload_optimizer', action='store_true',
