@@ -420,38 +420,60 @@ class GLiClassDataset(Dataset):
         return [item.get("_diversity", {}).get("overall_diversity", 0.5) for item in self._data]
 
     def estimate_lengths(self, batch_size=1000):
-        """Approximate token length of every sample (text + labels + media tokens), capped at max_length.
+        """Approximate token length of every sample (text + labels + media tokens); only the text is truncated to max_length.
 
         Used for length-grouped batching; much cheaper than preprocessing every sample (no image decoding).
         """
         if getattr(self, "_estimated_lengths", None) is not None:
             return self._estimated_lengths
         tokenizer = get_tokenizer(self.tokenizer)
+        # tokenizing millions of records takes very long: estimate from the UTF-8 size instead
+        approximate = len(self._data) > self.MAX_TOKENIZED_LENGTHS
         lengths = []
         for start in range(0, len(self._data), batch_size):
             chunk = self._data[start : start + batch_size]
             # longer texts are truncated to max_length anyway; bound the tokenizer work
-            texts = [
+            texts = [str(example["text"])[: self.max_length * 16] for example in chunk]
+            # the rest (prompt, examples, tasks, labels) is never truncated
+            others = [
                 " ".join(
                     [
                         str(example.get("prompt", "")),
-                        str(example["text"])[: self.max_length * 16],
+                        str(example.get("examples") or ""),
                         *(str(task.get("description", task.get("prompt", ""))) for task in example.get("tasks", [])),
                         *map(str, record_labels(example)),
                     ]
                 )
                 for example in chunk
             ]
-            ids = tokenizer(texts, add_special_tokens=False)["input_ids"]
-            for example, text_ids in zip(chunk, ids):
-                length = len(text_ids) + 2 * len(record_labels(example)) + len(example.get("tasks", [])) + 4
+            if approximate:
+                text_lengths, other_lengths = map(self._approximate_token_counts, (texts, others))
+            else:
+                text_lengths, other_lengths = (
+                    [len(ids) for ids in tokenizer(strings, add_special_tokens=False)["input_ids"]]
+                    for strings in (texts, others)
+                )
+            for example, text_length, other_length in zip(chunk, text_lengths, other_lengths):
+                length = other_length + 2 * len(record_labels(example)) + len(example.get("tasks", [])) + 4
                 length += sum(self._estimate_image_tokens(image) for image in example.get("images") or [])
                 length += self.ESTIMATED_AUDIO_TOKENS * len(example.get("audio") or [])
-                lengths.append(min(length, self.max_length))
+                lengths.append(max(length, min(length + text_length, self.max_length)))
         self._estimated_lengths = lengths
         return lengths
 
+    @staticmethod
+    def _approximate_token_counts(strings):
+        """Token counts from UTF-8 sizes: a digit or punctuation mark is about one token, other bytes 1 / 4.5."""
+        counts = []
+        for string in strings:
+            data = string.encode("utf-8", "ignore")
+            words = len(data.translate(None, b"0123456789"))
+            letters = len(data.translate(None, b"0123456789!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"))
+            counts.append(int(letters / 4.5 + 0.8 * (words - letters) + (len(data) - words)) + 1)
+        return counts
+
     ESTIMATED_AUDIO_TOKENS = 256
+    MAX_TOKENIZED_LENGTHS = 1_000_000
 
     def _estimate_image_tokens(self, image, default=256):
         """Image tokens from the image size; reads only the file header. Exact for Qwen-VL image processors."""

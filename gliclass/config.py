@@ -163,7 +163,7 @@ class GLiClassModelConfig(PretrainedConfig):
         # <<TASK>> opens a task block of a multi-task prompt; -1: the checkpoint has no such token
         self.task_token_index = task_token_index
 
-        # decoder-kv with a Qwen3 / Qwen3.5 (3.8) / Qwen4 backbone: attention layers see the whole sequence
+        # decoder-kv with a Qwen3 / Qwen3.5 (3.8) / Qwen4 / Gemma 4 backbone: attention layers see the whole sequence
         # instead of a causal prefix (see gliclass.bidirectional). The backbone then has no KV cache, so the
         # sequence is encoded in one pass and streaming is not available.
         self.bidirectional_decoder = bidirectional_decoder

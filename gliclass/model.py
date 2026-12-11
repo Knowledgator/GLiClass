@@ -1028,11 +1028,16 @@ class GLiClassDecoderKV(nn.Module):
             config.encoder_config = AutoConfig.from_pretrained(config.encoder_model_name)
 
         config_name = config.encoder_config.__class__.__name__
-        # EmbeddingGemma 2 is a bidirectional encoder; the causal Qwen backbones become bidirectional with
+        # EmbeddingGemma 2 is a bidirectional encoder; the causal Qwen and Gemma 4 backbones become bidirectional with
         # config.bidirectional_decoder. Either way there is no KV cache: the whole sequence is encoded in one pass
         self.is_encoder = config_name == "EmbeddingGemma2Config"
         bidirectional_decoder = bool(getattr(config, "bidirectional_decoder", False)) and not self.is_encoder
         self.bidirectional = self.is_encoder or bidirectional_decoder
+        bidirectional_gemma4 = bidirectional_decoder and config_name == "Gemma4Config"
+        if bidirectional_gemma4:
+            from .bidirectional import make_gemma4_config_bidirectional
+
+            make_gemma4_config_bidirectional(config.encoder_config)
 
         if getattr(config, "multimodal", False):
             # Base multi-modal model (no LM head): encodes images / audio and merges them into the sequence
@@ -1081,8 +1086,9 @@ class GLiClassDecoderKV(nn.Module):
                 f"decoder-kv architecture requires Qwen3, Qwen3.5, Qwen4-MoE or EmbeddingGemma 2. Got: {config_name}"
             )
 
-        if from_pretrained and self.is_encoder:
-            # pass the config so a text-only one (no vision / audio config) skips the media towers
+        if from_pretrained and (self.is_encoder or bidirectional_gemma4):
+            # pass the config so a text-only one (no vision / audio config) skips the media towers,
+            # and Gemma 4 is built with bidirectional attention
             self.decoder_model = ModelClass.from_pretrained(config.encoder_model_name, config=config.encoder_config)
         elif from_pretrained:
             self.decoder_model = ModelClass.from_pretrained(config.encoder_model_name)
@@ -1097,7 +1103,7 @@ class GLiClassDecoderKV(nn.Module):
             self.decoder_model.set_attn_implementation(decoder_attn)
             print(f"Decoder attention implementation: {decoder_attn}")
 
-        if bidirectional_decoder:
+        if bidirectional_decoder and not bidirectional_gemma4:
             from .bidirectional import enable_bidirectional_attention
 
             enable_bidirectional_attention(
@@ -1463,7 +1469,7 @@ class GLiClassDecoderKV(nn.Module):
             if self.is_encoder:
                 # media positions come from the placeholder token ids; padding mm_token_type_ids are not accepted
                 kwargs.pop("mm_token_type_ids", None)
-            cache_kwargs = {}
+            cache_kwargs = {} if self.is_encoder else {"use_cache": False}
         else:
             cache_kwargs = {"past_key_values": past_key_values, "use_cache": use_cache}
 

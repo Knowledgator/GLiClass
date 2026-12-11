@@ -1,6 +1,6 @@
-"""Bidirectional attention for the decoder backbones of decoder-kv (Qwen3, Qwen3.5 / 3.8, Qwen4).
+"""Bidirectional attention for the decoder backbones of decoder-kv (Qwen3, Qwen3.5 / 3.8, Qwen4, Gemma 4).
 
-These backbones are causal language models. The newer ones are hybrids that mix three kinds of token
+The Qwen backbones are causal language models. The newer ones are hybrids that mix three kinds of token
 mixers, listed per layer in ``config.layer_types``:
 
 * ``full_attention`` -- softmax attention under a causal mask (Qwen3, every 4th layer of Qwen3.5 / 3.8);
@@ -27,6 +27,10 @@ A bidirectional backbone has no KV cache: the whole sequence is encoded in one p
 
 Still causal: the hashed n-gram embeddings and their short convolution in Qwen4-MoE (PLE), which only
 look a few tokens back.
+
+Gemma 4 needs no hooks: transformers implements its bidirectional mode, for the sliding-window and the
+full-attention layers alike. It is a setting of the text config (see ``make_gemma4_config_bidirectional``)
+that must be in place before the backbone is built.
 """
 
 from __future__ import annotations
@@ -109,6 +113,18 @@ def _add_backward_pass(module, args, kwargs, output):
         **kwargs,
     )
     return output + module.backward_gate.to(output.dtype) * backward.flip(1)
+
+
+def make_gemma4_config_bidirectional(config) -> None:
+    """Switch a ``Gemma4Config`` to bidirectional attention in place; call it before building the backbone.
+
+    The text config is rebuilt rather than edited, because the settings that follow from the flag (no causal
+    masks, a sliding window split between both directions) are derived when the config is constructed.
+    """
+    text_config = config.text_config
+    if text_config.use_bidirectional_attention != "all":
+        values = {**text_config.to_dict(), "use_bidirectional_attention": "all"}
+        config.text_config = type(text_config)(**values)
 
 
 def text_model_of(decoder_model):

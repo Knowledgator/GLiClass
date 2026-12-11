@@ -33,6 +33,28 @@ else:
 
 ALL_LAYERNORM_LAYERS = [nn.LayerNorm, nn.RMSNorm]
 
+_training_thread_pinned = False
+
+
+def pin_training_thread() -> None:
+    """Pin the training thread to the CPU core in GLICLASS_PIN_CORE (unset: no pinning).
+
+    The forward pass (this thread) and the backward pass (the autograd thread, which inherits the affinity when it
+    starts) take turns. On separate cores each one idles half of the time, and a power-saving CPU governor keeps
+    both at a low clock: launching GPU kernels gets 3-4x slower. Sharing one core keeps that core at full speed.
+    Call it before the first backward pass.
+    """
+    global _training_thread_pinned
+    core = os.environ.get("GLICLASS_PIN_CORE")
+    if _training_thread_pinned or not core or not hasattr(os, "sched_setaffinity"):
+        return
+    _training_thread_pinned = True
+    all_cores = os.sched_getaffinity(0)
+    # DataLoader workers forked later (e.g. for evaluation) must not crowd onto the same core
+    os.register_at_fork(after_in_child=lambda: os.sched_setaffinity(0, all_cores))
+    os.sched_setaffinity(0, {int(core)})
+    print(f"Training thread pinned to CPU core {core}")
+
 
 class EWC:
     """Elastic Weight Consolidation for preventing catastrophic forgetting in GLiClass models."""
@@ -658,6 +680,7 @@ class Trainer(transformers.Trainer):
         Return:
             `torch.Tensor`: The tensor with training loss on this batch.
         """
+        pin_training_thread()
         model.train()
         try:
             if "labels_text" in inputs:
@@ -668,6 +691,10 @@ class Trainer(transformers.Trainer):
 
             with self.compute_loss_context_manager():
                 loss = self.compute_loss(model, inputs)
+
+            if getattr(self.args, "train_sampling_strategy", None) == "batch_rebalance":
+                # micro-batches differ in size: weight their mean losses so that every record counts the same
+                loss = loss * (inputs["input_ids"].shape[0] / self.args.train_batch_size)
 
             del inputs
 
