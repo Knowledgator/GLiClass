@@ -16,8 +16,9 @@ their own rows, because labels attend to each other in the prompt; all rows of
 a request, and of every request batched with it, still share the dynamic
 batcher's forward passes.
 
-With in-sequence multi-tasking (the deployment's ``in_sequence_multitask``, for
-checkpoints trained with the ``<<TASK>>`` token) the tasks of a request share
+With in-sequence multi-tasking (for checkpoints trained with the ``<<TASK>>``
+token; the deployment's ``in_sequence_multitask`` is the default and a request's
+``options.multitask`` overrides it) the tasks of a request share
 one row instead: every task is a ``<<TASK>>instruction`` block followed by its
 labels. Tasks are packed in request order while the row fits the model window
 and the label capacity; tasks with another adapter go to another row, and a
@@ -112,6 +113,11 @@ class ProcessEngine:
     ) -> list[dict[str, Any] | APIError]:
         """Independent requests run together; each succeeds or fails alone."""
         outcomes, plans = self._prepare(bodies, check_model=check_model)
+        self.execute(plans, run_rows)
+        return self._finish(outcomes, plans)
+
+    def execute(self, plans: list[tuple[int, Plan]], run_rows: Callable[[list[Row]], list[RowOutput]]) -> None:
+        """Run the rows of ``plans``; every plan gets its ``outputs`` or its ``error``."""
         rows = self._schedule(plans)
         if rows:
             try:
@@ -121,7 +127,6 @@ class ProcessEngine:
             except Exception as exc:
                 results = [exc] * len(rows)
             self._distribute(plans, results)
-        return self._finish(outcomes, plans)
 
     def process_batch(self, body: Any, run_rows: Callable[[list[Row]], list[RowOutput]]) -> dict[str, Any]:
         """``/v1/process/batch``: many items, per-item errors, order kept."""
@@ -145,11 +150,17 @@ class ProcessEngine:
         check_model: bool = True,
     ) -> list[dict[str, Any] | APIError]:
         outcomes, plans = self._prepare(bodies, check_model=check_model)
+        await self.execute_async(plans, run_row)
+        return self._finish(outcomes, plans)
+
+    async def execute_async(
+        self, plans: list[tuple[int, Plan]], run_row: Callable[[Row], Awaitable[RowOutput]]
+    ) -> None:
+        """Async ``execute``: one ``run_row`` call per row, so a dynamic batcher can merge them."""
         rows = self._schedule(plans)
         if rows:
             results = await asyncio.gather(*(run_row(row) for row in rows), return_exceptions=True)
             self._distribute(plans, list(results))
-        return self._finish(outcomes, plans)
 
     async def process_batch_async(self, body: Any, run_row: Callable[[Row], Awaitable[RowOutput]]) -> dict[str, Any]:
         items, model = self.parse_batch(body)
@@ -300,6 +311,12 @@ class ProcessEngine:
         plan.refs = [refs[index] for index in range(len(parsed.tasks))]  # results keep the request's task order
         return plan
 
+    def uses_multitask(self, parsed: ParsedRequest) -> bool:
+        wanted = parsed.options.multitask
+        if wanted is None:
+            wanted = self.capabilities.in_sequence_multitask
+        return bool(wanted) and self.capabilities.multitask_supported
+
     def task_tokens(self, task: TaskSpec) -> int:
         """Tokens of one task block: its marker, instruction and labels (plus a marker each)."""
         instruction = self.count_tokens(task.instruction) if task.instruction else 0
@@ -308,10 +325,11 @@ class ProcessEngine:
     def pack(self, parsed: ParsedRequest) -> list[list[tuple[int, TaskSpec]]]:
         """Tasks grouped by the row that scores them, as ``(index in the request, task)``.
 
-        One task per row, unless the deployment runs in-sequence multi-tasking.
+        One task per row, unless in-sequence multi-tasking is on: the request's ``options.multitask``,
+        else the deployment's default. It needs a checkpoint that supports it.
         """
         tasks = list(enumerate(parsed.tasks))
-        if not self.capabilities.in_sequence_multitask:
+        if not self.uses_multitask(parsed):
             return [[item] for item in tasks]
         max_labels = self.capabilities.limit("max_labels_per_task")
         text_tokens = self.count_tokens(parsed.rendered.text)
@@ -408,6 +426,7 @@ class ProcessEngine:
         if parsed.options.include_usage:
             response["usage"] = {
                 "rows": len({id(ref.row) for ref in plan.refs}),
+                "multitask": any(ref.offset is not None for ref in plan.refs),  # tasks shared a row
                 "tokens": sum(ref.tokens for ref in plan.refs),
                 "latency_ms": round((time.perf_counter() - plan.started) * 1000.0, 1),
             }

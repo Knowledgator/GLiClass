@@ -365,6 +365,8 @@ class DecoderKVScorer(nn.Module):
         return step_logits[-1]
 
     def _encode(self, hidden_states, attention_mask):
+        if not self.scorer_encoder.layer:  # scorer_encoder_num_layers=0: the MLP head alone
+            return hidden_states
         return self.scorer_encoder(hidden_states, attention_mask=attention_mask, return_dict=True).last_hidden_state
 
     def _valid_label_mask(self, input_ids, attention_mask, num_labels):

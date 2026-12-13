@@ -37,8 +37,15 @@ class Capabilities:
     limits: dict[str, int] = field(default_factory=dict)
     adapters_enabled: bool = False
     examples_supported: bool = False  # the checkpoint knows the few-shot example token
-    in_sequence_multitask: bool = False  # the tasks of a request share one model row
+    in_sequence_multitask: bool = False  # the tasks of a request share one model row (the default)
+    # The checkpoint can run several tasks in one row (it knows the <<TASK>> token); a request may
+    # then switch it on or off with ``options.multitask``.
+    multitask_supported: bool = False
     max_scale_steps: int = 21
+
+    def __post_init__(self) -> None:
+        if self.in_sequence_multitask:
+            self.multitask_supported = True
 
     def has_task(self, task_type: str) -> bool:
         return task_type in self.task_types
@@ -67,6 +74,7 @@ class Capabilities:
             "extensions": {
                 "examples": self.examples_supported,
                 "in_sequence_multitask": self.in_sequence_multitask,
+                "multitask": self.multitask_supported,
                 "score_scale": "step_labels",
                 "max_scale_steps": self.max_scale_steps,
             },
@@ -74,7 +82,11 @@ class Capabilities:
 
 
 def capabilities_from_config(
-    config: Any, *, examples_supported: bool = False, max_num_classes: int | None = None
+    config: Any,
+    *,
+    examples_supported: bool = False,
+    max_num_classes: int | None = None,
+    multitask_supported: bool = False,
 ) -> Capabilities:
     """Capabilities of a GLiClass deployment from its serve config.
 
@@ -103,5 +115,6 @@ def capabilities_from_config(
         adapters_enabled=bool(config.enable_polylora),
         examples_supported=examples_supported,
         in_sequence_multitask=bool(getattr(config, "in_sequence_multitask", False)),
+        multitask_supported=multitask_supported,
         max_scale_steps=int(getattr(config, "max_scale_steps", 21)),
     )

@@ -65,6 +65,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Use FlashDeBERTa kernels for DeBERTa-v2/v3 encoders",
     )
 
+    model_group.add_argument(
+        "--experts-implementation",
+        type=str,
+        default=None,
+        help="Experts implementation of a MoE decoder backbone: auto, grouped_mm, batched_mm, eager, "
+        "deepgemm or sonicmoe (default: the backbone's own, auto)",
+    )
+
     limits_group = parser.add_argument_group("Model Limits")
     limits_group.add_argument("--max-model-len", type=int, default=None, help="Maximum sequence length")
     limits_group.add_argument("--max-batch-size", type=int, default=None, help="Maximum batch size")
@@ -161,6 +169,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable torch.compile (also runs warmup for the precompiled batch sizes)",
     )
     perf_group.add_argument(
+        "--compile-mode",
+        type=str,
+        default=None,
+        choices=["default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"],
+        help="torch.compile mode; 'reduce-overhead' replays the compiled graphs as CUDA graphs",
+    )
+    perf_group.add_argument(
         "--precompile-on-startup",
         action="store_true",
         default=None,
@@ -254,6 +269,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run the tasks of a request in one model row, each as a <<TASK>> block with its labels "
         "(needs a checkpoint trained with the <<TASK>> token)",
     )
+    process_group.add_argument(
+        "--systemone-criterion-template",
+        type=str,
+        default=None,
+        help="Text of a /v1/systemone choice criterion shown to the model (default: '{title}: {description}')",
+    )
 
     polylora_group = parser.add_argument_group("PolyLoRA Configuration")
     polylora_group.add_argument(
@@ -331,6 +352,7 @@ def config_from_args(args: argparse.Namespace) -> GLiClassServeConfig:
         "device": args.device,
         "dtype": args.dtype,
         "quantization": args.quantization,
+        "experts_implementation": args.experts_implementation,
         "max_model_len": args.max_model_len,
         "max_batch_size": args.max_batch_size,
         "max_labels": args.max_labels,
@@ -349,6 +371,7 @@ def config_from_args(args: argparse.Namespace) -> GLiClassServeConfig:
         "ray_address": args.ray_address,
         "tokenizer_threads": args.tokenizer_threads,
         "enable_compilation": args.enable_compilation,
+        "compile_mode": args.compile_mode,
         "enable_flashdeberta": args.enable_flashdeberta,
         "precompile_on_startup": args.precompile_on_startup,
         "calibrate_on_startup": args.calibrate_on_startup,
@@ -379,6 +402,7 @@ def config_from_args(args: argparse.Namespace) -> GLiClassServeConfig:
         "max_request_bytes": args.max_request_bytes,
         "max_scale_steps": args.max_scale_steps,
         "in_sequence_multitask": args.in_sequence_multitask,
+        "systemone_criterion_template": args.systemone_criterion_template,
     }
     config.update(**cli_overrides)
     config.__post_init__()

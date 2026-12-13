@@ -1485,6 +1485,48 @@ def cast_trainable_to_bf16(model, minimal_size=4096):
           f'({cast * 2 / 1e9:.1f} GB)')
 
 
+def _is_decoder_weight_module(module):
+    """The modules holding the bulk of a decoder's weights: linear, embedding and MoE expert weights (3D)."""
+    return isinstance(module, (nn.Linear, nn.Embedding)) or type(module).__name__.endswith('Experts')
+
+
+def to_fp32_keep_decoder_weights(model):
+    """Cast the model to fp32 except the decoder's linear / embedding / expert weights, which keep their loaded dtype.
+
+    For --bf16 runs whose frozen decoder weights end up in bf16 anyway (LoRA, --train_last_layers): casting the whole
+    model to fp32 first needs 4 bytes per parameter in CPU RAM (224 GB for Qwen4-35B-A3B) and gets the process killed
+    in a 250 GB container. Call upcast_trainable_decoder_weights once freezing is done: it gives the end state of a
+    full fp32 cast followed by cast_frozen_to_bf16.
+    """
+    decoder = model.model.decoder_model
+    keep = {id(p) for m in decoder.modules() if _is_decoder_weight_module(m) for p in m.parameters(recurse=False)}
+    for param in model.parameters():
+        if id(param) not in keep and param.is_floating_point() and param.dtype != torch.float32:
+            param.data = param.data.float()
+    for module in model.modules():
+        for name, buffer in module.named_buffers(recurse=False):
+            if buffer.is_floating_point() and buffer.dtype != torch.float32:
+                setattr(module, name, buffer.float())
+    return model
+
+
+def upcast_trainable_decoder_weights(model):
+    """After freezing: trainable weights (whole modules, so that a layer never mixes dtypes) back to fp32."""
+    decoder = model.model.decoder_model
+    upcast = 0
+    for module in decoder.modules():
+        if _is_decoder_weight_module(module) and any(p.requires_grad for p in module.parameters()):
+            low = [p for p in module.parameters() if p.is_floating_point() and p.dtype != torch.float32]
+            upcast += sum(p.numel() for p in low)
+            for p in low:
+                p.data = p.data.float()
+    for param in model.parameters():  # e.g. adapters created in bf16 next to bf16 base weights
+        if param.requires_grad and param.is_floating_point() and param.dtype != torch.float32:
+            upcast += param.numel()
+            param.data = param.data.float()
+    print(f'Trainable decoder weights upcast to fp32: {upcast / 1e6:.1f}M parameters')
+
+
 def cast_frozen_to_bf16(model):
     """Store frozen decoder linear / embedding weights in bf16.
 

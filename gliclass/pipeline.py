@@ -251,6 +251,8 @@ class BaseZeroShotClassificationPipeline(ABC):
 
     # Whether the pipeline can put several tasks in one prompt (labels attend to their task description).
     SUPPORTS_TASKS = False
+    # Add the raw (calibrated) logit of its label to every prediction, as "logit".
+    return_logits = False
 
     def _resolve_multi_task(self, multi_task: bool | None) -> bool:
         """Whether a labels dict is run as tasks in one sequence: <<TASK>>description + its labels, per key.
@@ -366,11 +368,13 @@ class BaseZeroShotClassificationPipeline(ABC):
         threshold: float,
         initial_logits: torch.Tensor | None = None,
         normalize_sigmoid: bool = False,
+        return_logits: bool = False,
     ) -> tuple[List[Dict[str, Any]], Dict[str, float]]:
         """Convert one row of logits into predictions and a complete score map.
 
         With initial_logits (uncalibrated logits of a calibrated model), every prediction also carries
-        "initial_score"; "score" and the threshold use the calibrated logits.
+        "initial_score"; "score" and the threshold use the calibrated logits. With return_logits, every
+        prediction carries the logit behind its score as "logit".
 
         ``TaskLabels`` are decided per task: a single-label task returns its own best label. Its scores
         are the label sigmoids normalized over the task. The model is trained per label (BCE), so a
@@ -388,6 +392,7 @@ class BaseZeroShotClassificationPipeline(ABC):
                     threshold if task.threshold is None else task.threshold,
                     initial_logits=None if initial_logits is None else initial_logits[start:end],
                     normalize_sigmoid=True,
+                    return_logits=return_logits,
                 )
                 predictions.extend(task_predictions)
                 all_scores.update(task_scores)
@@ -406,6 +411,8 @@ class BaseZeroShotClassificationPipeline(ABC):
 
         def prediction(index):
             item = {"label": labels[index], "score": scores[index]}
+            if return_logits:
+                item["logit"] = float(logits[index])
             if initial_scores is not None:
                 item["initial_score"] = initial_scores[index]
             return item
@@ -673,6 +680,7 @@ class BaseZeroShotClassificationPipeline(ABC):
                     item_classification_type,
                     item_threshold,
                     initial_logits=None if initial_logits is None else initial_logits[i],
+                    return_logits=self.return_logits,
                 )
                 results.append(predictions)
                 if return_hierarchical:

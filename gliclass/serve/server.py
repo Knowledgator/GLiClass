@@ -21,6 +21,7 @@ from .stats import BatchStats
 from .config import GLiClassServeConfig
 from .memory import GLiClassMemoryEstimator
 from .api.errors import is_error_payload
+from .api.systemone import SystemOneError, SystemOneEngine
 
 logger = logging.getLogger("ray.serve")
 
@@ -76,7 +77,9 @@ class GLiClassServer:
         if config.enable_flashdeberta:
             logger.info("FlashDeBERTa enabled")
 
-        self.model = GLiClassModel.from_pretrained(config.model)
+        # Load in the serving dtype: a checkpoint saved in fp32 would otherwise need twice the
+        # host memory of the served model before the cast below.
+        self.model = GLiClassModel.from_pretrained(config.model, dtype=self.torch_dtype)
         self.model.config.max_labels_alloc = config.max_labels_alloc
         # Before PolyLoRA: its GPU adapter cache is allocated on the base model's device and dtype.
         self.model.to(device=self.device, dtype=self.torch_dtype)
@@ -107,6 +110,9 @@ class GLiClassServer:
             **pipeline_kwargs,
         )
         self.pipeline.pipe.adapter_model_kwargs = self._adapter_run_kwargs
+        # Process rows need the logits (the System One route takes a softmax over them); the
+        # legacy predict responses drop them again (see ``without_logits``).
+        self.pipeline.pipe.return_logits = True
 
         if torch.cuda.is_available():
             self.memory_estimator.measure_model_memory()
@@ -115,10 +121,14 @@ class GLiClassServer:
             logger.info("Compiling GLiClass model")
             # Warmup compiles a few graphs per precompiled batch size (see _precompile). Past
             # the limit torch silently runs uncompiled, so leave room for all of them.
+            # A decoder backbone compiles one graph per layer, and each of them counts.
             torch._dynamo.config.recompile_limit = max(
-                torch._dynamo.config.recompile_limit, 2 * len(config.precompiled_batch_sizes)
+                torch._dynamo.config.recompile_limit,
+                2 * len(config.precompiled_batch_sizes),
+                config.compile_recompile_limit,
             )
-            self.model.compile()
+            compile_kwargs = {"mode": config.compile_mode} if config.compile_mode else {}
+            self.model.compile(**compile_kwargs)
 
         if config.precompile_on_startup or config.enable_compilation:
             self._precompile()
@@ -467,7 +477,7 @@ class GLiClassServer:
             adapter_ids=adapter_id,
         )
 
-        return results
+        return [without_logits(predictions) for predictions in results]
 
     # -- process API -------------------------------------------------------------
 
@@ -478,6 +488,17 @@ class GLiClassServer:
             return self.pipeline.pipe.example_token in tokenizer.get_vocab()
         except Exception:
             return False
+
+    def _multitask_supported(self) -> bool:
+        """Whether the checkpoint can run several tasks in one row (it was trained with the task token)."""
+        pipe = getattr(self.pipeline, "pipe", None)
+        task_token_index = getattr(self.model.config, "task_token_index", -1)
+        return (
+            bool(getattr(pipe, "SUPPORTS_TASKS", False))
+            and isinstance(task_token_index, int)
+            and not isinstance(task_token_index, bool)
+            and task_token_index >= 0
+        )
 
     def _label_capacity(self) -> int | None:
         """Most labels the model can score at once, when it allocates a fixed number of label slots."""
@@ -504,6 +525,7 @@ class GLiClassServer:
                     self.config,
                     examples_supported=self._examples_supported(),
                     max_num_classes=self._label_capacity(),
+                    multitask_supported=self._multitask_supported(),
                 ),
                 max_tokens=self.config.max_model_len,
                 count_tokens=count_tokens,
@@ -539,6 +561,20 @@ class GLiClassServer:
         """``POST /v1/process/batch`` in-process. Raises ``APIError`` for a bad envelope."""
         return self.process_engine.process_batch(body, self.run_rows)
 
+    @property
+    def systemone_engine(self) -> SystemOneEngine:
+        """Request translator and answer assembler of ``/v1/systemone``."""
+        engine = self.__dict__.get("_systemone_engine")
+        if engine is None:
+            engine = self.__dict__["_systemone_engine"] = SystemOneEngine(
+                self.process_engine, criterion_template=self.config.systemone_criterion_template
+            )
+        return engine
+
+    def systemone(self, body: Any) -> dict[str, Any]:
+        """``POST /v1/systemone`` in-process. Raises ``SystemOneError`` for a rejected request."""
+        return self.systemone_engine.process(body, self.run_rows)
+
     def capabilities(self, model_id: str | None = None) -> dict[str, Any]:
         info = self.process_engine.capabilities
         if model_id is not None and model_id not in info.model_ids():
@@ -547,7 +583,11 @@ class GLiClassServer:
 
     def models(self) -> dict[str, Any]:
         info = self.process_engine.capabilities
-        return {"data": [{"id": info.model, "aliases": list(info.aliases)}]}
+        # "data": the process API's list; "models": the same models in the System One shape.
+        return {
+            "data": [{"id": info.model, "aliases": list(info.aliases)}],
+            "models": self.systemone_engine.models(),
+        }
 
     def health(self) -> dict[str, Any]:
         return {
@@ -573,6 +613,11 @@ def _is_label_tree(node: Any) -> bool:
     if isinstance(node, dict):
         return all(isinstance(key, str) and _is_label_tree(value) for key, value in node.items())
     return isinstance(node, str) or _is_string_list(node)
+
+
+def without_logits(predictions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Predictions as the legacy API returns them: without the logits kept for process rows."""
+    return [{key: value for key, value in item.items() if key != "logit"} for item in predictions]
 
 
 def row_labels(row: dict[str, Any]) -> list[str]:
@@ -775,7 +820,7 @@ def _build_deployment(config: GLiClassServeConfig):
                 prompt,
                 adapter_id,
             )
-            return results
+            return without_logits(results)
 
         def batch_stats(self, reset: bool = False) -> dict[str, Any]:
             """Forward passes by batch size; ``reset`` starts a new count."""
@@ -811,6 +856,13 @@ def _build_deployment(config: GLiClassServeConfig):
             except APIError as exc:
                 return exc.to_dict()
 
+        async def systemone(self, body: Any) -> tuple[int, dict[str, Any]]:
+            """``/v1/systemone``: the HTTP status and the response (``{"detail": ...}`` for an error)."""
+            try:
+                return 200, await self.server.systemone_engine.process_async(body, self._run_process_row)
+            except SystemOneError as exc:
+                return exc.status, exc.to_dict()
+
         def capabilities(self, model_id: str | None = None) -> dict[str, Any]:
             try:
                 return self.server.capabilities(model_id)
@@ -832,6 +884,16 @@ def _build_deployment(config: GLiClassServeConfig):
 
             route = path[path.find("/v1/") :]
             method = request.method
+            if route == "/v1/systemone":
+                if method != "POST":
+                    return JSONResponse({"detail": "Use POST for /v1/systemone"}, status_code=405)
+                try:
+                    body = await _read_json_body(request, self.server.config.max_request_bytes)
+                except APIError as exc:
+                    status = exc.status if exc.code == "PAYLOAD_TOO_LARGE" else 400
+                    return JSONResponse({"detail": exc.message}, status_code=status)
+                status, payload = await self.systemone(body)
+                return JSONResponse(payload, status_code=status)
             if route in ("/v1/process", "/v1/process/batch"):
                 if method != "POST":
                     return respond(APIError("INVALID_REQUEST", f"Use POST for {route}").to_dict())
@@ -1161,6 +1223,29 @@ class GLiClassFactory:
     ) -> dict[str, Any]:
         request = self._batch_body(items, defaults, options, model)
         return self._unwrap(await self._handle.process_batch.remote(request))
+
+    def systemone(
+        self,
+        state: Any = None,
+        questions: dict[str, Any] | None = None,
+        *,
+        options: dict[str, Any] | None = None,
+        model: str | None = None,
+        body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run one ``/v1/systemone`` request; raises ``SystemOneError`` when it is rejected.
+
+        Pass ``state`` and ``questions`` (``model`` defaults to the served model), or a complete
+        request as ``body``. ``options``: ``{"multitask": bool | None, "adapter_id": str | None}``.
+        """
+        if body is None:
+            body = {"model": model or self.model_id, "state": state, "questions": questions}
+            if options is not None:
+                body["options"] = options
+        status, payload = self._handle.systemone.remote(body).result()
+        if status != 200:
+            raise SystemOneError(status, payload.get("detail"))
+        return payload
 
     def capabilities(self, model_id: str | None = None) -> dict[str, Any]:
         return self._unwrap(self._handle.capabilities.remote(model_id).result())

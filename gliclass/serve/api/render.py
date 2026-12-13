@@ -188,6 +188,13 @@ class _Renderer:
             self.render_body(item, depth + 1, [*path, index])
 
 
+def render_value(value: Any) -> RenderedInput:
+    """Render JSON data as text without the input grammar: ``$type`` is an ordinary key here."""
+    renderer = _Renderer()
+    renderer.render_root(value)
+    return RenderedInput(text="".join(renderer.parts), leaves=renderer.leaves)
+
+
 def render_input(value: Any) -> RenderedInput:
     """Validate ``value`` against the input grammar and render it."""
     renderer = _Renderer()

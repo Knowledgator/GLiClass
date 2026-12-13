@@ -1103,6 +1103,13 @@ class GLiClassDecoderKV(nn.Module):
             self.decoder_model.set_attn_implementation(decoder_attn)
             print(f"Decoder attention implementation: {decoder_attn}")
 
+        # Optional experts implementation of a MoE backbone, e.g. GLICLASS_EXPERTS_IMPLEMENTATION=deepgemm
+        # (transformers: auto, grouped_mm, batched_mm, eager, deepgemm, sonicmoe). Unset: the backbone's default.
+        experts_implementation = os.environ.get("GLICLASS_EXPERTS_IMPLEMENTATION")
+        if experts_implementation and hasattr(self.decoder_model, "set_experts_implementation"):
+            self.decoder_model.set_experts_implementation(experts_implementation)
+            print(f"Decoder experts implementation: {experts_implementation}")
+
         if bidirectional_decoder and not bidirectional_gemma4:
             from .bidirectional import enable_bidirectional_attention
 

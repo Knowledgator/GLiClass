@@ -106,3 +106,11 @@ def test_check_row_flattens_hierarchical_labels_and_rejects_bad_input():
     for row in bad_rows:
         with pytest.raises(ValueError):
             check_row(*row)
+
+
+def test_experts_implementation_reaches_the_model_through_the_environment():
+    from gliclass.serve.config import GLiClassServeConfig
+
+    assert "GLICLASS_EXPERTS_IMPLEMENTATION" not in GLiClassServeConfig(model="m").to_env_vars()
+    config = GLiClassServeConfig(model="m", experts_implementation="deepgemm")
+    assert config.to_env_vars()["GLICLASS_EXPERTS_IMPLEMENTATION"] == "deepgemm"

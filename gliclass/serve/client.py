@@ -181,6 +181,46 @@ class GLiClassClient:
         """``POST /v1/process/batch``: items are ``{"id"?, "input", "tasks", "defaults"?, "options"?}``."""
         return self._request("POST", "/process/batch", self._body(defaults, options, model, items=items))
 
+    def systemone(
+        self,
+        state: Any,
+        questions: dict[str, dict[str, Any]],
+        *,
+        options: dict[str, Any] | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """``POST /v1/systemone``: one state, many named ``noul`` / ``choice`` / ``score`` questions.
+
+        ``options``: ``{"multitask": bool | None, "adapter_id": str | None}``. A ``choice`` may set
+        ``multi_label: true`` (and a ``threshold``) to get every matching criterion in ``choices``.
+
+        Example:
+            >>> client.systemone(
+            ...     "I was charged twice, please refund me.",
+            ...     questions={
+            ...         "billing": {"type": "noul", "instructions": "The message is about billing"},
+            ...         "tone": {"type": "choice", "criteria": {"angry": "Upset or hostile", "calm": None}},
+            ...         "topics": {"type": "choice", "multi_label": True, "criteria": {"refund": None, "bug": None}},
+            ...         "urgency": {"type": "score", "criteria": ["Can wait", "This week", "Today"]},
+            ...     },
+            ...     options={"multitask": True},
+            ... )["answers"]["tone"]["choice"]
+        """
+        body: dict[str, Any] = {"model": model or self.model, "state": state, "questions": questions}
+        if options is not None:
+            body["options"] = options
+        response = requests.post(f"{self.url}/v1/systemone", json=body, timeout=self.timeout)
+        if response.status_code >= 400:
+            try:
+                detail = response.json().get("detail")
+            except ValueError:
+                detail = None
+            if detail is not None:
+                message = detail if isinstance(detail, str) else str(detail)
+                raise GLiClassAPIError("SYSTEMONE", message, status=response.status_code, details=detail)
+            response.raise_for_status()
+        return response.json()
+
     async def process_async(self, input: Any, tasks: dict[str, dict[str, Any]], **kwargs) -> dict[str, Any]:
         import asyncio
 
