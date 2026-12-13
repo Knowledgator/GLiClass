@@ -79,7 +79,20 @@ class GLiClassServer:
 
         # Load in the serving dtype: a checkpoint saved in fp32 would otherwise need twice the
         # host memory of the served model before the cast below.
-        self.model = GLiClassModel.from_pretrained(config.model, dtype=self.torch_dtype)
+        if config.vllm_url:
+            from .vllm_backbone import load_model_with_vllm_backbone
+
+            logger.info("Decoder backbone: vLLM at %s (model %s)", config.vllm_url, config.vllm_model)
+            self.model = load_model_with_vllm_backbone(
+                config.model,
+                config.vllm_url,
+                served_model=config.vllm_model,
+                dtype=self.torch_dtype,
+                timeout_s=config.request_timeout_s,
+                api_key=config.vllm_api_key,
+            )
+        else:
+            self.model = GLiClassModel.from_pretrained(config.model, dtype=self.torch_dtype)
         self.model.config.max_labels_alloc = config.max_labels_alloc
         # Before PolyLoRA: its GPU adapter cache is allocated on the base model's device and dtype.
         self.model.to(device=self.device, dtype=self.torch_dtype)
@@ -114,6 +127,12 @@ class GLiClassServer:
         # legacy predict responses drop them again (see ``without_logits``).
         self.pipeline.pipe.return_logits = True
 
+        if config.fast_backbone:
+            from ..native_kernels import enable_fast_backbone
+
+            layers = enable_fast_backbone(self.model)
+            logger.info("Fast backbone: %d decoder layers on the fused full-sequence path", layers)
+
         if torch.cuda.is_available():
             self.memory_estimator.measure_model_memory()
 
@@ -133,7 +152,8 @@ class GLiClassServer:
         if config.precompile_on_startup or config.enable_compilation:
             self._precompile()
 
-        if config.calibrate_on_startup and torch.cuda.is_available():
+        # With a vLLM backbone the memory that limits a batch is vLLM's, which schedules it itself.
+        if config.calibrate_on_startup and torch.cuda.is_available() and not config.vllm_url:
             self._calibrate_memory()
 
         self.batch_stats.reset()  # count request traffic only, not warmup and calibration
@@ -322,7 +342,7 @@ class GLiClassServer:
         Returns:
             Optimal batch size from precompiled sizes
         """
-        if not self.config.use_memory_aware_batching or not torch.cuda.is_available():
+        if not self.config.use_memory_aware_batching or not torch.cuda.is_available() or self.config.vllm_url:
             return self.config.precompiled_batch_sizes[-1]
 
         if not self.memory_estimator.per_sample_table:

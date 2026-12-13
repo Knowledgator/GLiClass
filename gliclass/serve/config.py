@@ -24,6 +24,18 @@ class GLiClassServeConfig:
     # Experts implementation of a MoE decoder backbone (transformers: "auto", "grouped_mm", "batched_mm",
     # "eager", "deepgemm", "sonicmoe"). None keeps the backbone's default ("auto").
     experts_implementation: str | None = None
+    # Gated delta rule kernel of the linear-attention layers: "flashinfer" (native, needs flashinfer-python)
+    # or None for the backbone's default (flash-linear-attention).
+    gdn_backend: str | None = None
+    # Fused full-sequence path of Qwen4-MoE decoder layers (bfloat16, no KV cache): Triton kernels for the
+    # hyper-connections and the linear-attention layer, FlashInfer delta rule, DeepGEMM MegaMoE experts.
+    # Needs triton, flashinfer-python and DeepGEMM (GLICLASS_DEEPGEMM_PATH points at a copy if not installed).
+    fast_backbone: bool = False
+    # Run the decoder backbone of a decoder-kv model in a vLLM server (integrations/vllm) at this base URL,
+    # e.g. "http://127.0.0.1:8013". Only the scorer is loaded here. vllm_model is vLLM's served model name.
+    vllm_url: str | None = None
+    vllm_model: str = "gliclass"
+    vllm_api_key: str | None = None
 
     max_model_len: int = 2048
     max_labels: int = -1
@@ -107,6 +119,17 @@ class GLiClassServeConfig:
 
         validate_template(self.label_template)
         validate_template(self.systemone_criterion_template)
+        if self.vllm_url:
+            local_only = {
+                "fast_backbone": self.fast_backbone,
+                "gdn_backend": self.gdn_backend,
+                "experts_implementation": self.experts_implementation,
+                "quantization": self.quantization,
+                "enable_polylora": self.enable_polylora,
+            }
+            conflicts = sorted(name for name, value in local_only.items() if value)
+            if conflicts:
+                raise ValueError(f"vllm_url runs the backbone in vLLM; these options need a local one: {conflicts}")
         if self.max_batch_size not in self.precompiled_batch_sizes:
             self.precompiled_batch_sizes = sorted(set(self.precompiled_batch_sizes) | {self.max_batch_size})
         self.precompiled_batch_sizes = sorted(self.precompiled_batch_sizes)
@@ -120,6 +143,8 @@ class GLiClassServeConfig:
             env["USE_FLASHDEBERTA"] = "1"
         if self.experts_implementation:
             env["GLICLASS_EXPERTS_IMPLEMENTATION"] = self.experts_implementation
+        if self.gdn_backend:
+            env["GLICLASS_GDN_BACKEND"] = self.gdn_backend
         return env
 
     @classmethod

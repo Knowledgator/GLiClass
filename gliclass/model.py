@@ -1018,9 +1018,18 @@ class GLiClassDecoderKV(nn.Module):
     3. Hidden states → DecoderKVScorer (bidirectional encoder + extraction + MLP)
     """
 
-    def __init__(self, config: GLiClassModelConfig, from_pretrained=False):
+    def __init__(self, config: GLiClassModelConfig, from_pretrained=False, decoder_model=None):
         super().__init__()
         self.config = config
+
+        if decoder_model is not None:
+            # A ready backbone that runs elsewhere (see gliclass.serve.vllm_backbone): only the scorer is built here.
+            # It encodes each sequence whole and keeps no KV cache, like a bidirectional backbone.
+            self.is_encoder = False
+            self.bidirectional = True
+            self.decoder_model = decoder_model
+            self._init_scorer(config)
+            return
 
         if config.encoder_config is None:
             if config.encoder_model_name is None:
@@ -1110,6 +1119,13 @@ class GLiClassDecoderKV(nn.Module):
             self.decoder_model.set_experts_implementation(experts_implementation)
             print(f"Decoder experts implementation: {experts_implementation}")
 
+        # Optional native kernel for the linear-attention layers: GLICLASS_GDN_BACKEND=flashinfer
+        if os.environ.get("GLICLASS_GDN_BACKEND") == "flashinfer":
+            from .native_kernels import use_flashinfer_gated_delta_rule
+
+            if use_flashinfer_gated_delta_rule(self.decoder_model):
+                print("Decoder gated delta rule: flashinfer")
+
         if bidirectional_decoder and not bidirectional_gemma4:
             from .bidirectional import enable_bidirectional_attention
 
@@ -1134,6 +1150,9 @@ class GLiClassDecoderKV(nn.Module):
             if getattr(config, "freeze_media_encoders", True):
                 freeze_media_encoders(self.decoder_model)
 
+        self._init_scorer(config)
+
+    def _init_scorer(self, config: GLiClassModelConfig) -> None:
         from .scorers import DecoderKVScorer
 
         self.scorer = DecoderKVScorer(config)
@@ -1493,7 +1512,13 @@ class GLiClassDecoderKV(nn.Module):
         num_steps, halt_threshold = self._resolve_recurrence(use_recurrence, max_recurrent_steps, halt_threshold)
 
         text_hidden = text_mask = None
-        if self.scorer.read_text and num_steps > 1:
+        label_section = getattr(decoder_outputs, "label_section", None)
+        if label_section is not None:
+            # A remote backbone returns the label section alone, already cut out.
+            if self.scorer.read_text and num_steps > 1:
+                raise ValueError("A scorer that reads the text section needs the backbone's full hidden states.")
+            label_hidden, label_ids, label_mask = label_section
+        elif self.scorer.read_text and num_steps > 1:
             label_hidden, label_ids, label_mask, text_hidden, text_mask = self._extract_label_section(
                 hidden_states, input_ids, attention_mask, return_text_section=True
             )
@@ -1546,8 +1571,10 @@ class GLiClassDecoderKV(nn.Module):
 
 
 class GLiClassModel(GLiClassPreTrainedModel):
-    def __init__(self, config, from_pretrained=False):
+    def __init__(self, config, from_pretrained=False, decoder_model=None):
         super().__init__(config)
+        if decoder_model is not None and config.architecture_type != "decoder-kv":
+            raise ValueError("A ready decoder_model is only supported by the decoder-kv architecture.")
         if config.architecture_type == "uni-encoder":
             self.model = GLiClassUniEncoder(config, from_pretrained)
         elif config.architecture_type == "bi-encoder":
@@ -1559,7 +1586,7 @@ class GLiClassModel(GLiClassPreTrainedModel):
         elif config.architecture_type == "encoder-decoder-cls":
             self.model = GLiClassEncoderDecoderCLS(config, from_pretrained)
         elif config.architecture_type == "decoder-kv":
-            self.model = GLiClassDecoderKV(config, from_pretrained)
+            self.model = GLiClassDecoderKV(config, from_pretrained, decoder_model=decoder_model)
         self.calibrator = build_calibrator(config) if getattr(config, "use_calibrator", False) else None
         self.post_init()
 

@@ -73,6 +73,27 @@ def build_parser() -> argparse.ArgumentParser:
         "deepgemm or sonicmoe (default: the backbone's own, auto)",
     )
 
+    model_group.add_argument(
+        "--gdn-backend",
+        type=str,
+        default=None,
+        choices=["flashinfer"],
+        help="Kernel of the linear-attention gated delta rule (default: flash-linear-attention)",
+    )
+
+    model_group.add_argument(
+        "--fast-backbone",
+        action="store_true",
+        help="Fused kernels for Qwen4-MoE decoder layers (hyper-connections, linear attention, MegaMoE experts)",
+    )
+
+    model_group.add_argument(
+        "--vllm-url",
+        default=None,
+        help="Run the decoder backbone in a vLLM server at this base URL (integrations/vllm); loads the scorer only",
+    )
+    model_group.add_argument("--vllm-model", default=None, help="Served model name of the vLLM backbone")
+
     limits_group = parser.add_argument_group("Model Limits")
     limits_group.add_argument("--max-model-len", type=int, default=None, help="Maximum sequence length")
     limits_group.add_argument("--max-batch-size", type=int, default=None, help="Maximum batch size")
@@ -353,6 +374,10 @@ def config_from_args(args: argparse.Namespace) -> GLiClassServeConfig:
         "dtype": args.dtype,
         "quantization": args.quantization,
         "experts_implementation": args.experts_implementation,
+        "gdn_backend": args.gdn_backend,
+        "fast_backbone": args.fast_backbone or None,
+        "vllm_url": args.vllm_url,
+        "vllm_model": args.vllm_model,
         "max_model_len": args.max_model_len,
         "max_batch_size": args.max_batch_size,
         "max_labels": args.max_labels,
