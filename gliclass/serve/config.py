@@ -62,6 +62,14 @@ class GLiClassServeConfig:
     # model; {title} is its name. A criterion without a description is shown by its name alone.
     systemone_criterion_template: str = "{title}: {description}"
 
+    # Anchored looping of the text encoder's layers (gliclass/looping.py). None keeps the checkpoint's own
+    # value (its config.json); loop_steps: 1 turns looping off. A request turns it off for itself with
+    # ``options.loop: false`` (process and System One APIs) or ``"loop": false`` (legacy predict).
+    loop_layers: list[int] | None = None
+    loop_steps: int | None = None
+    loop_beta: float | None = None
+    loop_pin_routing: bool | None = None
+
     tokenizer_threads: int = 4
 
     enable_compilation: bool = False
@@ -107,9 +115,30 @@ class GLiClassServeConfig:
 
         validate_template(self.label_template)
         validate_template(self.systemone_criterion_template)
+        self._validate_loop()
         if self.max_batch_size not in self.precompiled_batch_sizes:
             self.precompiled_batch_sizes = sorted(set(self.precompiled_batch_sizes) | {self.max_batch_size})
         self.precompiled_batch_sizes = sorted(self.precompiled_batch_sizes)
+
+    def _validate_loop(self) -> None:
+        from gliclass.looping import validate_loop_settings
+
+        validate_loop_settings(
+            self.loop_layers,
+            1 if self.loop_steps is None else self.loop_steps,
+            0.5 if self.loop_beta is None else self.loop_beta,
+            True if self.loop_pin_routing is None else self.loop_pin_routing,
+        )
+
+    def loop_overrides(self) -> dict:
+        """The loop settings this deployment sets, as ``GLiClassModel.set_loop`` arguments (unset ones omitted)."""
+        values = {
+            "layers": self.loop_layers,
+            "steps": self.loop_steps,
+            "beta": self.loop_beta,
+            "pin_routing": self.loop_pin_routing,
+        }
+        return {key: value for key, value in values.items() if value is not None}
 
     def to_env_vars(self) -> dict:
         """Convert config to environment variables for model loading."""

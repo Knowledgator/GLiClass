@@ -282,6 +282,7 @@ class ProcessEngine:
                     "prompt": None,
                     "examples": None,
                     "adapter_id": pack[0][1].adapter_id,
+                    "loop": parsed.options.loop is not False,
                 }
                 tokens = self.count_tokens(text) + sum(self.task_tokens(task) for _, task in pack)
                 offset = 0
@@ -296,6 +297,7 @@ class ProcessEngine:
                 "prompt": task.instruction,
                 "examples": task.examples,
                 "adapter_id": task.adapter_id,
+                "loop": parsed.options.loop is not False,
             }
             tokens = self.row_tokens(row)
             if tokens > self.max_tokens:
@@ -310,6 +312,10 @@ class ProcessEngine:
             refs[index] = RowRef(task=task, row=row, tokens=tokens)
         plan.refs = [refs[index] for index in range(len(parsed.tasks))]  # results keep the request's task order
         return plan
+
+    def uses_loop(self, parsed: ParsedRequest) -> bool:
+        """Whether the request ran with anchored looping (the deployment loops and the request did not opt out)."""
+        return self.capabilities.loop_enabled and parsed.options.loop is not False
 
     def uses_multitask(self, parsed: ParsedRequest) -> bool:
         wanted = parsed.options.multitask
@@ -359,7 +365,8 @@ class ProcessEngine:
     def _row_key(row: Row) -> tuple:
         examples = json.dumps(row["examples"], sort_keys=True) if row["examples"] else None
         tasks = json.dumps(row["tasks"], sort_keys=True) if row.get("tasks") else None
-        return (row["text"], tuple(row["labels"]), row["prompt"], examples, row["adapter_id"], tasks)
+        loop = row.get("loop", True)
+        return (row["text"], tuple(row["labels"]), row["prompt"], examples, row["adapter_id"], tasks, loop)
 
     def _schedule(self, plans: list[tuple[int, Plan]]) -> list[Row]:
         """Unique rows of all plans; every ``RowRef`` gets the slot of its row."""
@@ -427,6 +434,7 @@ class ProcessEngine:
             response["usage"] = {
                 "rows": len({id(ref.row) for ref in plan.refs}),
                 "multitask": any(ref.offset is not None for ref in plan.refs),  # tasks shared a row
+                "loop": self.uses_loop(parsed),
                 "tokens": sum(ref.tokens for ref in plan.refs),
                 "latency_ms": round((time.perf_counter() - plan.started) * 1000.0, 1),
             }

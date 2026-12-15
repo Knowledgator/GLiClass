@@ -41,6 +41,7 @@ class GLiClassClient:
         examples: list[dict] | None = None,
         prompt: str | list[str] | None = None,
         adapter_id: str | None = None,
+        loop: bool | None = None,
     ) -> list[list[dict]]:
         """Classify text(s) - same interface as pipeline.
 
@@ -52,6 +53,7 @@ class GLiClassClient:
             examples: Optional list of example classifications
             prompt: Optional task description prompt (string or list)
             adapter_id: Optional LoRA adapter id
+            loop: False runs without the deployment's anchored looping (None / True keep it)
 
         Returns:
             List of results, one per text. Each result is a list of {"label": ..., "score": ...}
@@ -68,6 +70,8 @@ class GLiClassClient:
             payload["prompt"] = prompt
         if adapter_id is not None:
             payload["adapter_id"] = adapter_id
+        if loop is not None:
+            payload["loop"] = loop
 
         response = requests.post(self.url, json=payload, timeout=30)
         response.raise_for_status()
@@ -83,6 +87,7 @@ class GLiClassClient:
         examples: list[dict] | None = None,
         prompt: str | None = None,
         adapter_id: str | None = None,
+        loop: bool | None = None,
     ) -> list[dict]:
         """Classify a single text (convenience method).
 
@@ -98,7 +103,7 @@ class GLiClassClient:
         Returns:
             List of predictions: [{"label": ..., "score": ...}, ...]
         """
-        results = self(text, labels, threshold, multi_label, examples, prompt, adapter_id)
+        results = self(text, labels, threshold, multi_label, examples, prompt, adapter_id, loop)
         return results[0]
 
     def adapter_cache_status(self, adapter_id: str | None = None) -> dict:
@@ -191,7 +196,8 @@ class GLiClassClient:
     ) -> dict[str, Any]:
         """``POST /v1/systemone``: one state, many named ``noul`` / ``choice`` / ``score`` questions.
 
-        ``options``: ``{"multitask": bool | None, "adapter_id": str | None}``. A ``choice`` may set
+        ``options``: ``{"multitask": bool | None, "adapter_id": str | None, "loop": bool | None}`` (``loop: false``
+        answers without the deployment's anchored looping). A ``choice`` may set
         ``multi_label: true`` (and a ``threshold``) to get every matching criterion in ``choices``.
 
         Example:

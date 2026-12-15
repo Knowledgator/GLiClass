@@ -34,6 +34,8 @@ Extensions (a System One client never sends them):
   default; ``true`` on a checkpoint that cannot do it runs one row per question.
   ``usage.multitask`` reports what ran.
 * ``options.adapter_id`` -- the LoRA adapter of every question.
+* ``options.loop`` (``true`` / ``false`` / ``null``) -- ``false`` answers without the deployment's
+  anchored looping of encoder layers; ``usage.loop`` reports whether it ran.
 * ``choice`` with ``multi_label: true`` -- every criterion is judged on its own.
   The answer has ``choices`` (the names at or above ``threshold``, possibly
   none), independent ``probabilities`` that do not sum to 1, and the
@@ -63,7 +65,7 @@ if TYPE_CHECKING:
     from .engine import Row, Plan, RowOutput, ProcessEngine
 
 QUESTION_TYPES = ("noul", "choice", "score", "box")
-OPTION_KEYS = frozenset({"multitask", "adapter_id"})
+OPTION_KEYS = frozenset({"multitask", "adapter_id", "loop"})
 NOUL_IDS = ("true", "false")
 MAX_NESTING = 64
 MAX_CHOICES = 255
@@ -271,6 +273,11 @@ class SystemOneEngine:
             if not isinstance(adapter_id, str):
                 raise _invalid("'adapter_id' must be a string or null", "options", "adapter_id")
             options.adapter_id = adapter_id
+        loop = raw.get("loop")
+        if loop is not None:
+            if not isinstance(loop, bool):
+                raise _invalid("'loop' must be a boolean or null", "options", "loop")
+            options.loop = loop
         return options
 
     def parse_question(self, name: str, raw: Any, options: Options) -> Question:
@@ -418,6 +425,7 @@ class SystemOneEngine:
                 "output_tokens": 0,
                 "rows": len({id(ref.row) for ref in plan.refs}),
                 "multitask": any(ref.offset is not None for ref in plan.refs),
+                "loop": self.engine.uses_loop(plan.parsed),
             },
         }
 

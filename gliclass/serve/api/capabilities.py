@@ -42,6 +42,9 @@ class Capabilities:
     # then switch it on or off with ``options.multitask``.
     multitask_supported: bool = False
     max_scale_steps: int = 21
+    # The deployment loops text-encoder layers (anchored looping); a request may turn it off with
+    # ``options.loop: false``.
+    loop_enabled: bool = False
 
     def __post_init__(self) -> None:
         if self.in_sequence_multitask:
@@ -77,6 +80,7 @@ class Capabilities:
                 "multitask": self.multitask_supported,
                 "score_scale": "step_labels",
                 "max_scale_steps": self.max_scale_steps,
+                "loop": self.loop_enabled,
             },
         }
 
@@ -87,6 +91,7 @@ def capabilities_from_config(
     examples_supported: bool = False,
     max_num_classes: int | None = None,
     multitask_supported: bool = False,
+    loop_enabled: bool = False,
 ) -> Capabilities:
     """Capabilities of a GLiClass deployment from its serve config.
 
@@ -117,4 +122,5 @@ def capabilities_from_config(
         in_sequence_multitask=bool(getattr(config, "in_sequence_multitask", False)),
         multitask_supported=multitask_supported,
         max_scale_steps=int(getattr(config, "max_scale_steps", 21)),
+        loop_enabled=loop_enabled,
     )

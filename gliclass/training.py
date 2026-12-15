@@ -1412,6 +1412,7 @@ def add_lora(model, rank, alpha=None, dropout=0.0, targets=LORA_TARGETS, bf16=Fa
     if not lora:
         raise ValueError(f'--lora_targets matched no linear layer of the decoder: {targets}')
     for param in lora.values():
+        param.data = param.data.float()  # PEFT creates adapters in the base weight's dtype, e.g. bf16
         param.requires_grad_(True)
     if bf16:
         cast_frozen_to_bf16(model)

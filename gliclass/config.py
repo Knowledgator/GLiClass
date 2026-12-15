@@ -4,6 +4,7 @@ from transformers.models.auto import CONFIG_MAPPING
 from transformers.configuration_utils import PretrainedConfig
 
 from .utils import is_module_available
+from .looping import validate_loop_settings
 
 IS_TURBOT5 = is_module_available("turbot5")
 
@@ -84,6 +85,10 @@ class GLiClassModelConfig(PretrainedConfig):
         multimodal=False,
         freeze_media_encoders=True,
         use_embedding_projection=None,
+        loop_layers=None,
+        loop_steps=1,
+        loop_beta=0.5,
+        loop_pin_routing=True,
         **kwargs,
     ):
         if isinstance(encoder_config, dict):
@@ -242,5 +247,14 @@ class GLiClassModelConfig(PretrainedConfig):
         # audio can be supplied next to text; freeze_media_encoders keeps those encoders fixed during training.
         self.multimodal = multimodal
         self.freeze_media_encoders = freeze_media_encoders
+
+        # Anchored looping of text-encoder layers at inference (see gliclass/looping.py): each layer in
+        # loop_layers runs loop_steps damped sub-steps and is mixed with its plain output by loop_beta.
+        # loop_steps=1 (or loop_layers=None) is the unmodified model. loop_pin_routing keeps MoE routing fixed.
+        validate_loop_settings(loop_layers, loop_steps, loop_beta, loop_pin_routing)
+        self.loop_layers = None if loop_layers is None else [int(i) for i in loop_layers]
+        self.loop_steps = loop_steps
+        self.loop_beta = float(loop_beta)
+        self.loop_pin_routing = loop_pin_routing
 
         super().__init__(problem_type=problem_type, **kwargs)

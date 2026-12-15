@@ -7,6 +7,7 @@ import math
 import asyncio
 import logging
 import functools
+import contextlib
 from typing import Any
 
 import torch
@@ -84,6 +85,13 @@ class GLiClassServer:
         # Before PolyLoRA: its GPU adapter cache is allocated on the base model's device and dtype.
         self.model.to(device=self.device, dtype=self.torch_dtype)
         self.model.eval()
+        # Anchored looping: the serve config overrides the checkpoint's settings (before PolyLoRA wraps the
+        # encoder and before compilation).
+        loop_overrides = config.loop_overrides()
+        if loop_overrides:
+            self.model.set_loop(**loop_overrides)
+        if self.loop_enabled:
+            logger.info("Anchored looping: %s", self.model.loop_settings)
         if config.enable_polylora:
             self._initialize_polylora()
 
@@ -138,6 +146,18 @@ class GLiClassServer:
 
         self.batch_stats.reset()  # count request traffic only, not warmup and calibration
         logger.info("GLiClass server initialized successfully")
+
+    @property
+    def loop_enabled(self) -> bool:
+        """Whether the served model loops text-encoder layers by default (requests may opt out)."""
+        settings = getattr(self.model, "loop_settings", None)
+        return bool(settings and settings.get("loop_layers") and (settings.get("loop_steps") or 1) > 1)
+
+    def _loop_context(self, enabled: bool):
+        """Run a batch with the deployment's looping (enabled) or without it."""
+        if enabled or not hasattr(self.model, "looping"):
+            return contextlib.nullcontext()
+        return self.model.looping(steps=1)
 
     @property
     def batch_stats(self) -> BatchStats:
@@ -380,6 +400,7 @@ class GLiClassServer:
         examples: list[dict[str, Any]] | list[list[dict[str, Any]] | None] | None = None,
         prompt: str | list[str] | None = None,
         adapter_ids: str | list[str] | None = None,
+        loop: bool | list[bool | None] | None = None,
     ) -> list[list[dict[str, Any]]]:
         """Run batch inference using the shared zero-shot pipeline.
 
@@ -391,13 +412,18 @@ class GLiClassServer:
             examples: Shared examples or one example set per text
             prompt: Shared prompt or one prompt per text
             adapter_ids: Shared LoRA adapter id or one adapter id per text
+            loop: Shared or per-text anchored looping: False runs without it, True / None keep the deployment's
 
         Returns:
             List of prediction dicts
         """
         adapter_ids = self._resolve_adapter_ids(adapter_ids, len(texts))
-        if not self._polylora_mixes_adapters and adapter_ids is not None and len(set(adapter_ids)) > 1:
-            return self._run_batch_per_adapter(texts, labels, threshold, multi_label, examples, prompt, adapter_ids)
+        loops = _row_loops(loop, len(texts))
+        split_adapters = not self._polylora_mixes_adapters and adapter_ids is not None and len(set(adapter_ids)) > 1
+        if split_adapters or len(set(loops)) > 1:
+            return self._run_batch_grouped(
+                texts, labels, threshold, multi_label, examples, prompt, adapter_ids, loops, split_adapters
+            )
 
         if isinstance(multi_label, list):
             classification_type = ["multi-label" if item else "single-label" for item in multi_label]
@@ -405,19 +431,23 @@ class GLiClassServer:
             classification_type = "multi-label" if multi_label else "single-label"
 
         self.batch_stats.record(len(texts))
-        return self.pipeline(
-            texts,
-            labels,
-            threshold=threshold,
-            batch_size=max(len(texts), 1),
-            classification_type=classification_type,
-            examples=examples,
-            prompt=prompt,
-            adapter_ids=adapter_ids,
-        )
+        with self._loop_context(loops[0] if loops else True):
+            return self.pipeline(
+                texts,
+                labels,
+                threshold=threshold,
+                batch_size=max(len(texts), 1),
+                classification_type=classification_type,
+                examples=examples,
+                prompt=prompt,
+                adapter_ids=adapter_ids,
+            )
 
-    def _run_batch_per_adapter(self, texts, labels, threshold, multi_label, examples, prompt, adapter_ids):
-        """Run a mixed-adapter batch as one sub-batch per adapter, in the original order.
+    def _run_batch_grouped(
+        self, texts, labels, threshold, multi_label, examples, prompt, adapter_ids, loops, split_adapters
+    ):
+        """Run a mixed batch as sub-batches, in the original order: one per looping mode (rows that opted
+        out of looping run apart), and one per adapter when the encoder cannot mix adapters in a forward.
 
         Per-text arguments (lists with one value per text) are split with the texts; shared
         ones (one label list, one threshold, shared examples) go to every sub-batch.
@@ -437,14 +467,21 @@ class GLiClassServer:
         values = {"labels": labels, "threshold": threshold, "multi_label": multi_label}
         values.update(examples=examples, prompt=prompt)
 
-        groups: dict[str, list[int]] = {}
-        for index, adapter_id in enumerate(adapter_ids):
-            groups.setdefault(adapter_id, []).append(index)
+        groups: dict[tuple, list[int]] = {}
+        for index in range(num_texts):
+            adapter_key = adapter_ids[index] if split_adapters else None
+            groups.setdefault((adapter_key, loops[index]), []).append(index)
 
         results: list[Any] = [None] * num_texts
-        for adapter_id, indices in groups.items():
+        for (adapter_key, loop), indices in groups.items():
             kwargs = {key: [value[i] for i in indices] if per_text[key] else value for key, value in values.items()}
-            group_results = self._run_batch_internal([texts[i] for i in indices], adapter_ids=adapter_id, **kwargs)
+            if split_adapters:
+                group_adapters = adapter_key
+            else:
+                group_adapters = None if adapter_ids is None else [adapter_ids[i] for i in indices]
+            group_results = self._run_batch_internal(
+                [texts[i] for i in indices], adapter_ids=group_adapters, loop=loop, **kwargs
+            )
             for position, index in enumerate(indices):
                 results[index] = group_results[position]
         return results
@@ -458,9 +495,12 @@ class GLiClassServer:
         examples: list[dict[str, Any]] | None = None,
         prompt: str | list[str] | None = None,
         adapter_id: str | None = None,
+        loop: bool | None = None,
     ) -> list[list[dict[str, Any]]]:
         if isinstance(texts, str):
             texts = [texts]
+        if loop is not None and not isinstance(loop, bool):
+            raise ValueError("'loop' must be a boolean")
 
         if threshold is None:
             threshold = self.config.default_threshold
@@ -475,6 +515,7 @@ class GLiClassServer:
             examples=examples,
             prompt=prompt,
             adapter_ids=adapter_id,
+            loop=loop,
         )
 
         return [without_logits(predictions) for predictions in results]
@@ -526,6 +567,7 @@ class GLiClassServer:
                     examples_supported=self._examples_supported(),
                     max_num_classes=self._label_capacity(),
                     multitask_supported=self._multitask_supported(),
+                    loop_enabled=self.loop_enabled,
                 ),
                 max_tokens=self.config.max_model_len,
                 count_tokens=count_tokens,
@@ -549,6 +591,7 @@ class GLiClassServer:
                     examples=examples if any(examples) else None,
                     prompt=[row["prompt"] for row in part],
                     adapter_ids=[row["adapter_id"] for row in part],
+                    loop=[row.get("loop", True) for row in part],
                 )
             )
         return outputs
@@ -596,6 +639,7 @@ class GLiClassServer:
             "device": self.config.device,
             "cuda_available": torch.cuda.is_available(),
             "polylora": self.config.enable_polylora,
+            "loop": self.model.loop_settings if self.loop_enabled else None,
             "max_batch_size": self.batch_size_fn(),
             "task_types": list(self.process_engine.capabilities.task_types),
         }
@@ -613,6 +657,15 @@ def _is_label_tree(node: Any) -> bool:
     if isinstance(node, dict):
         return all(isinstance(key, str) and _is_label_tree(value) for key, value in node.items())
     return isinstance(node, str) or _is_string_list(node)
+
+
+def _row_loops(loop: bool | list[bool | None] | None, num_texts: int) -> list[bool]:
+    """One looping flag per text: False opts out of the deployment's looping, True / None keep it."""
+    if isinstance(loop, list):
+        if len(loop) != num_texts:
+            raise ValueError(f"Expected {num_texts} loop flags, got {len(loop)}")
+        return [item is not False for item in loop]
+    return [loop is not False] * num_texts
 
 
 def without_logits(predictions: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -749,6 +802,7 @@ def _build_deployment(config: GLiClassServeConfig):
             examples_list: list[list[dict[str, Any]] | None],
             prompts_list: list[str | None],
             adapter_ids: list[str | None],
+            loops: list[bool],
         ) -> list[list[dict[str, Any]]]:
             """Single forward pass over the Ray-accumulated batch.
 
@@ -778,6 +832,7 @@ def _build_deployment(config: GLiClassServeConfig):
                 examples=examples_list,
                 prompt=prompts_list,
                 adapter_ids=adapter_ids,
+                loop=loops,
             )
 
             return results
@@ -791,8 +846,11 @@ def _build_deployment(config: GLiClassServeConfig):
             examples: list[dict[str, Any]] | None = None,
             prompt: str | None = None,
             adapter_id: str | None = None,
+            loop: bool | None = None,
         ) -> list[dict[str, Any]]:
-            """Single prediction endpoint - one text per request."""
+            """Single prediction endpoint - one text per request; ``loop=False`` runs it without looping."""
+            if loop is not None and not isinstance(loop, bool):
+                raise ValueError("'loop' must be a boolean")
             # Reject bad input and unknown adapters here: inside the batch, the error would
             # fail every request batched with this one.
             labels = check_row(
@@ -819,6 +877,7 @@ def _build_deployment(config: GLiClassServeConfig):
                 examples,
                 prompt,
                 adapter_id,
+                loop is not False,
             )
             return without_logits(results)
 
@@ -841,6 +900,7 @@ def _build_deployment(config: GLiClassServeConfig):
                 row["examples"],
                 row["prompt"],
                 row["adapter_id"],
+                row.get("loop", True),
             )
 
         async def process(self, body: Any) -> dict[str, Any]:
@@ -969,6 +1029,7 @@ def _build_deployment(config: GLiClassServeConfig):
                             examples=examples[index] if per_text_examples else examples,
                             prompt=prompt[index] if per_text_prompt else prompt,
                             adapter_id=payload.get("adapter_id"),
+                            loop=payload.get("loop"),
                         )
                         for index, text in enumerate(texts)
                     )
@@ -1088,6 +1149,7 @@ class GLiClassFactory:
         examples: list[dict[str, Any]] | None = None,
         prompt: str | list[str] | None = None,
         adapter_id: str | None = None,
+        loop: bool | None = None,
     ) -> dict[str, Any] | list[dict[str, Any]]:
         """Blocking prediction. Returns dict for str input, list for list input."""
         single = isinstance(texts, str)
@@ -1102,6 +1164,7 @@ class GLiClassFactory:
                 examples,
                 prompt,
                 adapter_id,
+                loop,
             )
             for t in items
         ]
@@ -1117,6 +1180,7 @@ class GLiClassFactory:
         examples: list[dict[str, Any]] | None = None,
         prompt: str | list[str] | None = None,
         adapter_id: str | None = None,
+        loop: bool | None = None,
     ) -> dict[str, Any] | list[dict[str, Any]]:
         """Async prediction. Concurrent calls accumulate into one batch."""
         import asyncio
@@ -1133,6 +1197,7 @@ class GLiClassFactory:
                 examples,
                 prompt,
                 adapter_id,
+                loop,
             )
             for t in items
         ]

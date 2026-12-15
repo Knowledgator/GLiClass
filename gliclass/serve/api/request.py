@@ -24,6 +24,9 @@ low-scoring top label into ``null``. ``options.adapter_id`` is an alias of
 ``options.multitask`` (``true`` / ``false`` / ``null``) chooses in-sequence multi-tasking
 for the request: ``null`` keeps the deployment's default, and ``true`` on a checkpoint
 that cannot do it runs one row per task.
+
+``options.loop`` (``true`` / ``false`` / ``null``): ``false`` runs the request without the deployment's
+anchored looping of encoder layers; ``true`` and ``null`` keep it.
 """
 
 from __future__ import annotations
@@ -47,6 +50,7 @@ OPTION_KEYS = frozenset(
         "reference_date",
         "adapter_id",
         "multitask",
+        "loop",
     }
 )
 # ``include_evidence`` / ``include_layout_text`` / ``reference_date`` belong to task and
@@ -97,6 +101,8 @@ class Options:
     # In-sequence multi-tasking for this request: True / False, or None for the deployment's
     # default. True on a checkpoint that cannot do it runs one row per task.
     multitask: bool | None = None
+    # Anchored looping for this request: False runs it without looping; True / None use the deployment's.
+    loop: bool | None = None
 
 
 @dataclass
@@ -193,6 +199,8 @@ def parse_options(raw: Any, path: str = "/options") -> Options:
         options.adapter_id = raw["adapter_id"]
     if raw.get("multitask") is not None:
         options.multitask = _bool(raw["multitask"], "multitask", f"{path}/multitask")
+    if raw.get("loop") is not None:
+        options.loop = _bool(raw["loop"], "loop", f"{path}/loop")
     return options
 
 

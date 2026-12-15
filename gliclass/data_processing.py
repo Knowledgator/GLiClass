@@ -6,6 +6,7 @@ import torch
 from torch.utils.data import Dataset
 from torch.nn.utils.rnn import pad_sequence
 
+from .loss_functions import DEFAULT_LOSS, LOSS_TYPE_IDS, normalize_loss_type
 from .multimodal import MEDIA_KEYS, is_processor, collate_media, get_tokenizer, process_multimodal_with_budget
 
 TASK_TOKEN = "<<TASK>>"
@@ -110,6 +111,16 @@ def format_decoder_kv_sequence(
         sep_token=sep_token,
         task_token=task_token,
     )
+
+
+TASK_TYPE_KEYS = ("classification_type", "task_type")
+TASK_TYPE_ALIASES = {"single": "single-label", "multi": "multi-label"}
+
+
+def normalize_task_type(task_type) -> str:
+    """Canonical task type: lower case with '-' (so 'single_label' and 'Single-Label' are 'single-label')."""
+    key = str(task_type).strip().lower().replace("_", "-")
+    return TASK_TYPE_ALIASES.get(key, key)
 
 
 def record_labels(example) -> list[str]:
@@ -393,7 +404,15 @@ class GLiClassDataset(Dataset):
         max_labels=50,
         labels_tokenizer=None,
         shuffle_labels=True,
+        task_type_losses=None,
+        default_loss=DEFAULT_LOSS,
     ):
+        """task_type_losses: {task type: loss}, e.g. {"single-label": "ce", "multi-label": "focal"}, picks the
+        loss of every record / task from its ``classification_type`` (or ``task_type``) field; a ``loss``
+        field on the record or task names its loss directly. Everything else gets default_loss.
+        Losses: focal (focal loss with the model's focal_loss_alpha / gamma), bce (binary cross-entropy),
+        ce (cross-entropy of a softmax over the labels of one task). See ``task_typed_loss``.
+        """
         self.tokenizer = tokenizer
         self.labels_tokenizer = labels_tokenizer
         self.label2description = label2description
@@ -408,6 +427,11 @@ class GLiClassDataset(Dataset):
         self.get_negatives = get_negatives
         self.max_labels = max_labels
         self.shuffle_labels = shuffle_labels
+        self.default_loss = normalize_loss_type(default_loss)
+        self.task_type_losses = {
+            normalize_task_type(task_type): normalize_loss_type(loss) for task_type, loss in (task_type_losses or {}).items()
+        }
+        self.typed_losses = self._use_typed_losses()
 
         self.sep_token = "<<SEP>>"
         self.label_token = "<<LABEL>>"
@@ -415,6 +439,36 @@ class GLiClassDataset(Dataset):
         self.task_token = TASK_TOKEN
         self.augmenter = DataAugmenter(augment_config, examples, self.dataset_labels, label2description)
         print("Total labels: ", len(self.dataset_labels))
+
+    def _use_typed_losses(self):
+        """Per-label loss types are sent to the model only when some record can get a loss other than focal."""
+        explicit = any(
+            "loss" in example or any("loss" in task for task in example.get("tasks", ())) for example in self._data
+        )
+        wanted = explicit or self.default_loss != DEFAULT_LOSS or any(
+            loss != DEFAULT_LOSS for loss in self.task_type_losses.values()
+        )
+        if wanted and self.problem_type != "multi_label_classification":
+            print("Per-task loss types need problem_type='multi_label_classification'; ignoring them.")
+            return False
+        return wanted
+
+    def resolve_loss(self, item, parent=None) -> str:
+        """Loss of a task (item) of a record (parent), or of a flat record: the most specific setting wins.
+
+        For item and then parent: an explicit ``loss`` field, then the loss task_type_losses gives its
+        ``classification_type`` / ``task_type``. Otherwise default_loss.
+        """
+        for source in (item, parent):
+            if not source:
+                continue
+            if source.get("loss"):
+                return normalize_loss_type(source["loss"])
+            for key in TASK_TYPE_KEYS:
+                task_type = source.get(key)
+                if task_type is not None and normalize_task_type(task_type) in self.task_type_losses:
+                    return self.task_type_losses[normalize_task_type(task_type)]
+        return self.default_loss
 
     def get_diversity(self):
         return [item.get("_diversity", {}).get("overall_diversity", 0.5) for item in self._data]
@@ -513,8 +567,8 @@ class GLiClassDataset(Dataset):
         records = list(example["tasks"])
         if self.shuffle_labels:
             random.shuffle(records)
-        tasks, targets = [], []
-        for record in records:
+        tasks, targets, loss_types, groups = [], [], [], []
+        for group, record in enumerate(records):
             labels = list(record["all_labels"])
             if self.shuffle_labels:
                 random.shuffle(labels)
@@ -524,9 +578,13 @@ class GLiClassDataset(Dataset):
             else:
                 targets.extend(1.0 if label in true_labels else 0.0 for label in labels)
             tasks.append(LabelTask(str(record.get("description", record.get("prompt", "")) or ""), labels))
+            loss_types.extend([LOSS_TYPE_IDS[self.resolve_loss(record, example)]] * len(labels))
+            groups.extend([group] * len(labels))
         example = dict(example)
         example["all_labels"] = TaskLabels(tasks)
         example["label_targets"] = targets
+        example["label_loss_types"] = loss_types
+        example["label_groups"] = groups
         return example
 
     def shuffle_example_labels(self, example):
@@ -731,7 +789,20 @@ class GLiClassDataset(Dataset):
             model_inputs = self.tokenize_and_prepare_labels_for_decoder_kv(example)
         else:
             raise NotImplementedError("This architecture type is not implemented.")
+        if self.typed_losses:
+            self.add_loss_types(example, model_inputs)
         return model_inputs
+
+    def add_loss_types(self, example, model_inputs):
+        """Loss type id and task index of every label slot (a flat record is one task)."""
+        if "label_loss_types" in example:
+            loss_types, groups = example["label_loss_types"], example["label_groups"]
+        else:
+            num_labels = len(example["all_labels"])
+            loss_types = [LOSS_TYPE_IDS[self.resolve_loss(example)]] * num_labels
+            groups = [0] * num_labels
+        model_inputs["label_loss_types"] = torch.tensor(loss_types, dtype=torch.long)
+        model_inputs["label_groups"] = torch.tensor(groups, dtype=torch.long)
 
 
 def pad_2d_tensor(key_data):

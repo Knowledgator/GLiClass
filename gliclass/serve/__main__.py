@@ -276,6 +276,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Text of a /v1/systemone choice criterion shown to the model (default: '{title}: {description}')",
     )
 
+    loop_group = parser.add_argument_group("Anchored looping (default: the checkpoint's config.json)")
+    loop_group.add_argument(
+        "--loop-layers",
+        type=_parse_int_list,
+        default=None,
+        help="Comma-separated text-encoder layers to loop, negative from the end (e.g. '18,19,20,21')",
+    )
+    loop_group.add_argument("--loop-steps", type=int, default=None, help="Sub-steps per looped layer; 1 turns it off")
+    loop_group.add_argument("--loop-beta", type=float, default=None, help="Weight of the anchor (plain output)")
+    loop_group.add_argument(
+        "--loop-pin-routing",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Keep the MoE routing of the anchor pass in the sub-steps",
+    )
+
     polylora_group = parser.add_argument_group("PolyLoRA Configuration")
     polylora_group.add_argument(
         "--enable-polylora",
@@ -403,6 +419,10 @@ def config_from_args(args: argparse.Namespace) -> GLiClassServeConfig:
         "max_scale_steps": args.max_scale_steps,
         "in_sequence_multitask": args.in_sequence_multitask,
         "systemone_criterion_template": args.systemone_criterion_template,
+        "loop_layers": args.loop_layers,
+        "loop_steps": args.loop_steps,
+        "loop_beta": args.loop_beta,
+        "loop_pin_routing": args.loop_pin_routing,
     }
     config.update(**cli_overrides)
     config.__post_init__()
