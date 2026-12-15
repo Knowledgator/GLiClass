@@ -390,3 +390,64 @@ def test_models_are_listed_in_the_system_one_shape():
 
     assert [model["name"] for model in models] == [MODEL, "jev-latest"]
     assert set(models[0]) == {"name", "description", "release_date"}
+
+
+# -- softmax temperature -------------------------------------------------------------
+
+
+def softmax_t(logits, temperature):
+    weights = [math.exp(logit / temperature) for logit in logits]
+    return [w / sum(weights) for w in weights]
+
+
+CALIBRATED = {
+    "tone": QUESTIONS["tone"],
+    "urgency": QUESTIONS["urgency"],
+    "billing": {
+        "type": "noul",
+        "instructions": "Is it about billing?",
+        "criteria": {"true": "refund requested", "false": "nothing about money"},
+    },
+    "single": {"type": "noul", "instructions": "refund is requested"},
+}
+
+
+@pytest.mark.parametrize("where", ["deployment", "request"])
+def test_temperature_divides_the_logits_of_every_softmax_answer(where):
+    engine = make_engine() if where == "request" else SystemOneEngine(make_engine().engine, softmax_temperature=2.0)
+    extra = {"options": {"temperature": 2.0}} if where == "request" else {}
+    plain, _ = ask(CALIBRATED)
+    warm, _ = ask(CALIBRATED, engine=engine, **extra)
+    hi, lo = math.log(9), math.log(1 / 9)  # FakeModel logits of 0.9 / 0.1
+
+    assert warm["usage"]["temperature"] == 2.0 and plain["usage"]["temperature"] == 1.0
+    tone = warm["answers"]["tone"]
+    assert tone["choice"] == plain["answers"]["tone"]["choice"] == "refund"
+    assert tone["probabilities"]["refund"] == pytest.approx(softmax_t([hi, lo], 2.0)[0])
+    assert tone["confidence"] < plain["answers"]["tone"]["confidence"]
+    urgency = softmax_t([lo, lo, hi], 2.0)  # "crashes" occurs in the state
+    assert [warm["answers"]["urgency"]["probabilities"][k] for k in "012"] == pytest.approx(urgency)
+    assert warm["answers"]["urgency"]["score"] == pytest.approx(urgency[1] + 2 * urgency[2])
+    assert warm["answers"]["billing"]["noul"] == pytest.approx(softmax_t([hi, lo], 2.0)[0])
+    # a single statement is an independent sigmoid score: no softmax, no temperature
+    assert warm["answers"]["single"]["noul"] == pytest.approx(plain["answers"]["single"]["noul"])
+
+
+def test_request_temperature_overrides_the_deployment_and_null_keeps_it():
+    engine = SystemOneEngine(make_engine().engine, softmax_temperature=2.0)
+    response, _ = ask(QUESTIONS, engine=engine, options={"temperature": 1})
+    assert response["usage"]["temperature"] == 1.0
+    response, _ = ask(QUESTIONS, engine=engine, options={"temperature": None})
+    assert response["usage"]["temperature"] == 2.0
+
+
+@pytest.mark.parametrize("value", [0, -1, "2", True, float("inf")])
+def test_invalid_temperature_is_rejected_with_422(value):
+    body = {"model": MODEL, "state": STATE, "questions": QUESTIONS, "options": {"temperature": value}}
+    error = error_of(body)
+    assert error.status == 422
+
+
+def test_deployment_temperature_must_be_positive():
+    with pytest.raises(ValueError):
+        SystemOneEngine(make_engine().engine, softmax_temperature=0)
