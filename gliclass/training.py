@@ -1,5 +1,5 @@
-import math
 import os
+import math
 from typing import Any, Dict, List, Tuple, Callable
 from dataclasses import field, dataclass
 
@@ -11,17 +11,17 @@ from tqdm import tqdm
 from torch import nn
 from transformers import ZeroShotClassificationPipeline as TransformersClassificationPipeline
 from torch.utils.data import Dataset, DataLoader
-from torch.optim.optimizer import Optimizer
 from transformers.trainer import (
     get_parameter_names,
     is_sagemaker_mp_enabled,
 )
+from torch.optim.optimizer import Optimizer
 
 from .utils import default_f1_reward, is_module_available
+from .pipeline import ZeroShotClassificationPipeline
 from .multimodal import get_tokenizer
 from .bidirectional import backward_gates
 from .data_processing import TASK_TOKEN
-from .pipeline import ZeroShotClassificationPipeline
 
 if is_module_available("apex"):
     from apex import amp
@@ -33,7 +33,7 @@ else:
 
 ALL_LAYERNORM_LAYERS = [nn.LayerNorm, nn.RMSNorm]
 
-_training_thread_pinned = False
+_training_thread_pinned = []  # non-empty once pinned (a list, so no `global` is needed)
 
 
 def pin_training_thread() -> None:
@@ -44,11 +44,10 @@ def pin_training_thread() -> None:
     both at a low clock: launching GPU kernels gets 3-4x slower. Sharing one core keeps that core at full speed.
     Call it before the first backward pass.
     """
-    global _training_thread_pinned
     core = os.environ.get("GLICLASS_PIN_CORE")
     if _training_thread_pinned or not core or not hasattr(os, "sched_setaffinity"):
         return
-    _training_thread_pinned = True
+    _training_thread_pinned.append(True)
     all_cores = os.sched_getaffinity(0)
     # DataLoader workers forked later (e.g. for evaluation) must not crowd onto the same core
     os.register_at_fork(after_in_child=lambda: os.sched_setaffinity(0, all_cores))
@@ -307,10 +306,10 @@ class CPUOffloadAdamW(Optimizer):
 
     Gradients:
         offload_gradients=False  bf16 gradients accumulate on the GPU and move to the CPU once per optimizer step.
-        offload_gradients=True   every parameter's gradient moves to the CPU accumulator (fp32) as soon as backward has
-                                 produced it and is freed on the GPU: no gradient memory on the GPU, but one transfer
-                                 of all gradients per backward pass. Gradient clipping then happens here (max_grad_norm),
-                                 since the trainer no longer sees the gradients.
+        offload_gradients=True   every parameter's gradient moves to the CPU accumulator (fp32) as soon as backward
+                                 has produced it and is freed on the GPU: no gradient memory on the GPU, but one
+                                 transfer of all gradients per backward pass. Gradient clipping then happens here
+                                 (max_grad_norm), since the trainer no longer sees the gradients.
 
     The CPU masters and Adam moments are not part of state_dict() (hundreds of GB for a 35B backbone): a resumed run
     starts them again from the checkpoint's weights.
@@ -412,7 +411,9 @@ class CPUOffloadAdamW(Optimizer):
     def _clip(self):
         device_grads = []
         if self.device_optimizer is not None:
-            device_grads = [p.grad for g in self.device_optimizer.param_groups for p in g["params"] if p.grad is not None]
+            device_grads = [
+                p.grad for g in self.device_optimizer.param_groups for p in g["params"] if p.grad is not None
+            ]
         total = sum(float(self._host[param].grad.norm()) ** 2 for param in self._accumulated)
         total += sum(float(grad.float().norm()) ** 2 for grad in device_grads)
         norm = total**0.5
@@ -1244,14 +1245,18 @@ class RLTrainer(Trainer):
 #     merge_lora(model)                      # fold the adapters in; save_pretrained gives a plain GLiClass model
 # ----------------------------------------------------------------------------------------------------------------------
 
+
 def check_added_tokens(text_tokenizer, words):
     """Fail loudly when a tokenizer cannot add tokens, e.g. Qwen4's remote-code tokenizer (Qwen4Tokenizer): there
     len() does not grow and a second add_tokens call reuses the id of the first added token, so <<TASK>> would get
     the id of <<LABEL>>. Use the repository's conventional tokenizer (tokenizer-compat) instead.
     """
     ids = [text_tokenizer.convert_tokens_to_ids(word) for word in words]
-    known = {word: text_tokenizer.convert_tokens_to_ids(word) for word in
-             ("<<LABEL>>", "<<SEP>>", "<<EXAMPLE>>", TASK_TOKEN) if word in text_tokenizer.get_vocab()}
+    known = {
+        word: text_tokenizer.convert_tokens_to_ids(word)
+        for word in ("<<LABEL>>", "<<SEP>>", "<<EXAMPLE>>", TASK_TOKEN)
+        if word in text_tokenizer.get_vocab()
+    }
     if len(set(known.values())) < len(known) or any(i is None or i >= len(text_tokenizer) for i in ids):
         raise ValueError(
             f"{type(text_tokenizer).__name__} did not add {words} as distinct tokens "
@@ -1262,6 +1267,7 @@ def check_added_tokens(text_tokenizer, words):
 
 
 SPECIAL_TOKEN_INIT_WORDS = {"<<LABEL>>": "label", "<<SEP>>": "text", "<<EXAMPLE>>": "example", "<<TASK>>": "task"}
+
 
 def init_special_token_embeddings(embeddings, text_tokenizer, new_ids, num_pretrained_rows):
     """Initialize the rows of newly added special tokens from the embedding of a descriptive word.
@@ -1277,13 +1283,15 @@ def init_special_token_embeddings(embeddings, text_tokenizer, new_ids, num_pretr
         target_norm = weight[:num_pretrained_rows].float().norm(dim=-1).median()
         for token, token_id in new_ids.items():
             word = SPECIAL_TOKEN_INIT_WORDS.get(token, token.strip("<>").lower())
-            word_ids = [i for i in text_tokenizer(word, add_special_tokens=False)['input_ids']
-                        if i < num_pretrained_rows]
+            word_ids = [
+                i for i in text_tokenizer(word, add_special_tokens=False)["input_ids"] if i < num_pretrained_rows
+            ]
             if not word_ids:
                 continue
             vector = weight[word_ids].float().mean(dim=0)
             weight[token_id] = (vector * target_norm / vector.norm()).to(weight.dtype)
             print(f'Initialized {token} (id {token_id}) from "{word}" embedding, norm {target_norm:.3f}')
+
 
 def add_task_token(model, tokenizer):
     """Give the model the <<TASK>> token of multi-task prompts (see gliclass.data_processing.format_labels).
@@ -1296,11 +1304,14 @@ def add_task_token(model, tokenizer):
         text_tokenizer.add_tokens([TASK_TOKEN], special_tokens=True)
         check_added_tokens(text_tokenizer, [TASK_TOKEN])
         embeddings = model.resize_token_embeddings(len(text_tokenizer))
-        init_special_token_embeddings(embeddings, text_tokenizer,
-                                      {TASK_TOKEN: text_tokenizer.convert_tokens_to_ids(TASK_TOKEN)},
-                                      num_pretrained_rows)
+        init_special_token_embeddings(
+            embeddings,
+            text_tokenizer,
+            {TASK_TOKEN: text_tokenizer.convert_tokens_to_ids(TASK_TOKEN)},
+            num_pretrained_rows,
+        )
     model.config.task_token_index = text_tokenizer.convert_tokens_to_ids(TASK_TOKEN)
-    print(f'Multi-task prompts enabled: {TASK_TOKEN} is token {model.config.task_token_index}')
+    print(f"Multi-task prompts enabled: {TASK_TOKEN} is token {model.config.task_token_index}")
 
 
 def freeze_decoder(model, train_last_layers=None):
@@ -1314,9 +1325,9 @@ def freeze_decoder(model, train_last_layers=None):
     the first trainable layer is detached, so the backward pass stops there instead of running through all frozen
     layers; the special token rows then stay at their initial values.
     """
-    decoder = getattr(model.model, 'decoder_model', None)
+    decoder = getattr(model.model, "decoder_model", None)
     if decoder is None:
-        raise ValueError('--freeze_decoder / --train_last_layers require --architecture_type decoder-kv')
+        raise ValueError("--freeze_decoder / --train_last_layers require --architecture_type decoder-kv")
     decoder.requires_grad_(False)
     # the gates of the right-to-left linear-attention passes are new parameters: a frozen backbone still learns
     # how much of them to use (see gliclass.bidirectional)
@@ -1325,14 +1336,14 @@ def freeze_decoder(model, train_last_layers=None):
 
     if train_last_layers is not None:
         if not 0 < train_last_layers <= 1:
-            raise ValueError(f'--train_last_layers must be in (0, 1], got {train_last_layers}')
-        text_model = getattr(decoder, 'language_model', decoder)
+            raise ValueError(f"--train_last_layers must be in (0, 1], got {train_last_layers}")
+        text_model = getattr(decoder, "language_model", decoder)
         layers = text_model.layers
         num_trainable = math.ceil(train_last_layers * len(layers))
         first_trainable = len(layers) - num_trainable
         for layer in layers[first_trainable:]:
             layer.requires_grad_(True)
-        if getattr(text_model, 'norm', None) is not None:
+        if getattr(text_model, "norm", None) is not None:
             text_model.norm.requires_grad_(True)
 
         # gradient checkpointing makes the embedding output require grad (enable_input_require_grads),
@@ -1340,21 +1351,32 @@ def freeze_decoder(model, train_last_layers=None):
         def detach_hidden_states(_module, args, kwargs):
             if args:
                 return (args[0].detach(), *args[1:]), kwargs
-            return args, {**kwargs, 'hidden_states': kwargs['hidden_states'].detach()}
+            return args, {**kwargs, "hidden_states": kwargs["hidden_states"].detach()}
 
         layers[first_trainable].register_forward_pre_hook(detach_hidden_states, with_kwargs=True)
         trainable = sum(param.numel() for param in model.parameters() if param.requires_grad)
         total = sum(param.numel() for param in model.parameters())
-        print(f'Decoder frozen except its last {num_trainable} of {len(layers)} layers '
-              f'(layers {first_trainable}-{len(layers) - 1}) and final norm: '
-              f'{trainable / 1e6:.1f}M of {total / 1e6:.1f}M parameters receive gradients')
+        print(
+            f"Decoder frozen except its last {num_trainable} of {len(layers)} layers "
+            f"(layers {first_trainable}-{len(layers) - 1}) and final norm: "
+            f"{trainable / 1e6:.1f}M of {total / 1e6:.1f}M parameters receive gradients"
+        )
         return
 
     config = model.config
-    special_ids = sorted({index for index in (config.class_token_index, config.text_token_index,
-                                              config.example_token_index, getattr(config, 'sep_token_index', None),
-                                              getattr(config, 'task_token_index', None))
-                          if index is not None and index >= 0})
+    special_ids = sorted(
+        {
+            index
+            for index in (
+                config.class_token_index,
+                config.text_token_index,
+                config.example_token_index,
+                getattr(config, "sep_token_index", None),
+                getattr(config, "task_token_index", None),
+            )
+            if index is not None and index >= 0
+        }
+    )
     embeddings = decoder.get_input_embeddings().weight
     special_ids = [index for index in special_ids if index < embeddings.shape[0]]
     if special_ids:
@@ -1367,21 +1389,27 @@ def freeze_decoder(model, train_last_layers=None):
     trainable = sum(param.numel() for param in model.parameters() if param.requires_grad and param is not embeddings)
     trainable += len(special_ids) * embeddings.shape[1]
     total = sum(param.numel() for param in model.parameters())
-    print(f'Decoder frozen (special token rows {special_ids} stay trainable): '
-          f'{trainable / 1e6:.1f}M of {total / 1e6:.1f}M parameters receive gradients')
+    print(
+        f"Decoder frozen (special token rows {special_ids} stay trainable): "
+        f"{trainable / 1e6:.1f}M of {total / 1e6:.1f}M parameters receive gradients"
+    )
+
 
 # attention, linear-attention and dense MLP projections of the Qwen backbones (MoE: the shared expert). The routed
 # MoE experts are 3D parameters, not nn.Linear modules: they get adapters only with add_lora(expert_rank=...).
-LORA_TARGETS = (r'.*\.(self_attn\.(q|k|v|o)_proj|linear_attn\.(in_proj_qkv|in_proj_z|out_proj)'
-                r'|mlp\.(shared_expert\.)?(gate|up|down)_proj)')
+LORA_TARGETS = (
+    r".*\.(self_attn\.(q|k|v|o)_proj|linear_attn\.(in_proj_qkv|in_proj_z|out_proj)"
+    r"|mlp\.(shared_expert\.)?(gate|up|down)_proj)"
+)
 # the 3D weights of the routed experts (e.g. Qwen4-MoE: 256 experts per layer, 8 active per token)
-LORA_EXPERT_PARAMETERS = ('mlp.experts.gate_up_proj', 'mlp.experts.down_proj')
+LORA_EXPERT_PARAMETERS = ("mlp.experts.gate_up_proj", "mlp.experts.down_proj")
 # rank_pattern / alpha_pattern key: PEFT matches it against the full parameter name, e.g. layers.0.mlp.experts.down_proj
-EXPERT_KEY = r'mlp\.experts\.(gate_up_proj|down_proj)'
+EXPERT_KEY = r"mlp\.experts\.(gate_up_proj|down_proj)"
 
 
-def add_lora(model, rank, alpha=None, dropout=0.0, targets=LORA_TARGETS, bf16=False, expert_rank=None,
-             expert_alpha=None):
+def add_lora(
+    model, rank, alpha=None, dropout=0.0, targets=LORA_TARGETS, bf16=False, expert_rank=None, expert_alpha=None
+):
     """decoder-kv: freeze the decoder and train LoRA adapters on its linear layers (plus the scorer and, as with
     --freeze_decoder, the rows of the special tokens). With bf16 the frozen base weights are stored in bf16.
 
@@ -1391,37 +1419,44 @@ def add_lora(model, rank, alpha=None, dropout=0.0, targets=LORA_TARGETS, bf16=Fa
     """
     from peft import LoraConfig, inject_adapter_in_model
 
-    decoder = getattr(model.model, 'decoder_model', None)
+    decoder = getattr(model.model, "decoder_model", None)
     if decoder is None:
-        raise ValueError('--lora_rank requires --architecture_type decoder-kv')
+        raise ValueError("--lora_rank requires --architecture_type decoder-kv")
     expert_kwargs = {}
     if expert_rank:
         if dropout:
-            raise ValueError('--lora_expert_rank needs --lora_dropout 0 (PEFT expert adapters have no dropout)')
-        has_experts = [name for name, _ in decoder.named_parameters()
-                       if any(name.endswith(p) for p in LORA_EXPERT_PARAMETERS)]
+            raise ValueError("--lora_expert_rank needs --lora_dropout 0 (PEFT expert adapters have no dropout)")
+        has_experts = [
+            name for name, _ in decoder.named_parameters() if any(name.endswith(p) for p in LORA_EXPERT_PARAMETERS)
+        ]
         if not has_experts:
-            raise ValueError(f'--lora_expert_rank: the decoder has no routed expert weights {LORA_EXPERT_PARAMETERS}')
-        expert_kwargs = dict(target_parameters=list(LORA_EXPERT_PARAMETERS),
-                             rank_pattern={EXPERT_KEY: expert_rank},
-                             alpha_pattern={EXPERT_KEY: expert_alpha or 2 * expert_rank})
-    inject_adapter_in_model(LoraConfig(r=rank, lora_alpha=alpha or 2 * rank, lora_dropout=dropout,
-                                       target_modules=targets, **expert_kwargs), decoder)
+            raise ValueError(f"--lora_expert_rank: the decoder has no routed expert weights {LORA_EXPERT_PARAMETERS}")
+        expert_kwargs = {
+            "target_parameters": list(LORA_EXPERT_PARAMETERS),
+            "rank_pattern": {EXPERT_KEY: expert_rank},
+            "alpha_pattern": {EXPERT_KEY: expert_alpha or 2 * expert_rank},
+        }
+    inject_adapter_in_model(
+        LoraConfig(r=rank, lora_alpha=alpha or 2 * rank, lora_dropout=dropout, target_modules=targets, **expert_kwargs),
+        decoder,
+    )
     freeze_decoder(model)
-    lora = {name: param for name, param in decoder.named_parameters() if 'lora_' in name}
+    lora = {name: param for name, param in decoder.named_parameters() if "lora_" in name}
     if not lora:
-        raise ValueError(f'--lora_targets matched no linear layer of the decoder: {targets}')
+        raise ValueError(f"--lora_targets matched no linear layer of the decoder: {targets}")
     for param in lora.values():
         param.data = param.data.float()  # PEFT creates adapters in the base weight's dtype, e.g. bf16
         param.requires_grad_(True)
     if bf16:
         cast_frozen_to_bf16(model)
-    expert = {name: param for name, param in lora.items() if '.mlp.experts.' in name}
+    expert = {name: param for name, param in lora.items() if ".mlp.experts." in name}
     linear_params = sum(p.numel() for name, p in lora.items() if name not in expert) / 1e6
-    print(f'LoRA rank {rank}: {linear_params:.1f}M adapter parameters on {(len(lora) - len(expert)) // 2} layers')
+    print(f"LoRA rank {rank}: {linear_params:.1f}M adapter parameters on {(len(lora) - len(expert)) // 2} layers")
     if expert:
-        print(f'LoRA expert rank {expert_rank}: {sum(p.numel() for p in expert.values()) / 1e6:.1f}M adapter '
-              f'parameters on {len(expert) // 2} routed-expert weights')
+        print(
+            f"LoRA expert rank {expert_rank}: {sum(p.numel() for p in expert.values()) / 1e6:.1f}M adapter "
+            f"parameters on {len(expert) // 2} routed-expert weights"
+        )
 
 
 def merge_lora(model):
@@ -1435,7 +1470,7 @@ def merge_lora(model):
     decoder = model.model.decoder_model
     outermost = []  # (parent, attribute, wrapper); inner wrappers of a chain are merged with their outermost one
     for name, module in decoder.named_modules():
-        parent_name, _, child_name = name.rpartition('.')
+        parent_name, _, child_name = name.rpartition(".")
         parent = decoder.get_submodule(parent_name) if parent_name else decoder
         if isinstance(module, LoraLayer) and not isinstance(parent, LoraLayer):
             outermost.append((parent, child_name, module))
@@ -1448,7 +1483,7 @@ def merge_lora(model):
             merged += 1
             layer = layer.base_layer
         setattr(parent, child_name, base)
-    print(f'Merged {merged} LoRA adapters into the decoder')
+    print(f"Merged {merged} LoRA adapters into the decoder")
 
 
 def freeze_ngram_embeddings(model, bf16=False):
@@ -1456,9 +1491,9 @@ def freeze_ngram_embeddings(model, bf16=False):
     bf16, for Qwen4-35B-A3B). Only the table itself is frozen: the PLE projections, conv and norms keep training if
     their layer does. With bf16 the frozen tables are stored in bf16 (frozen weights never need fp32).
     """
-    tables = [module for name, module in model.named_modules() if name.endswith('ngram_embedding')]
+    tables = [module for name, module in model.named_modules() if name.endswith("ngram_embedding")]
     if not tables:
-        print('WARNING: --freeze_ngram_embeddings: the model has no n-gram embedding table')
+        print("WARNING: --freeze_ngram_embeddings: the model has no n-gram embedding table")
         return
     params = 0
     for module in tables:
@@ -1466,8 +1501,10 @@ def freeze_ngram_embeddings(model, bf16=False):
         if bf16:
             module.to(torch.bfloat16)
         params += sum(param.numel() for param in module.parameters())
-    print(f'Frozen {len(tables)} n-gram embedding table(s): {params / 1e9:.2f}B parameters'
-          + (' (stored in bf16)' if bf16 else ''))
+    print(
+        f"Frozen {len(tables)} n-gram embedding table(s): {params / 1e9:.2f}B parameters"
+        + (" (stored in bf16)" if bf16 else "")
+    )
 
 
 def cast_trainable_to_bf16(model, minimal_size=4096):
@@ -1477,18 +1514,19 @@ def cast_trainable_to_bf16(model, minimal_size=4096):
     decoder = model.model.decoder_model
     cast = 0
     for module in decoder.modules():
-        if isinstance(module, (nn.Linear, nn.Embedding)) or type(module).__name__.endswith('Experts'):
+        if isinstance(module, (nn.Linear, nn.Embedding)) or type(module).__name__.endswith("Experts"):
             for param in module.parameters(recurse=False):
                 if param.requires_grad and param.dtype == torch.float32 and param.numel() >= minimal_size:
                     param.data = param.data.to(torch.bfloat16)
                     cast += param.numel()
-    print(f'Trainable decoder weights stored in bf16 on the GPU: {cast / 1e9:.2f}B parameters '
-          f'({cast * 2 / 1e9:.1f} GB)')
+    print(
+        f"Trainable decoder weights stored in bf16 on the GPU: {cast / 1e9:.2f}B parameters ({cast * 2 / 1e9:.1f} GB)"
+    )
 
 
 def _is_decoder_weight_module(module):
     """The modules holding the bulk of a decoder's weights: linear, embedding and MoE expert weights (3D)."""
-    return isinstance(module, (nn.Linear, nn.Embedding)) or type(module).__name__.endswith('Experts')
+    return isinstance(module, (nn.Linear, nn.Embedding)) or type(module).__name__.endswith("Experts")
 
 
 def to_fp32_keep_decoder_weights(model):
@@ -1525,7 +1563,7 @@ def upcast_trainable_decoder_weights(model):
         if param.requires_grad and param.is_floating_point() and param.dtype != torch.float32:
             upcast += param.numel()
             param.data = param.data.float()
-    print(f'Trainable decoder weights upcast to fp32: {upcast / 1e6:.1f}M parameters')
+    print(f"Trainable decoder weights upcast to fp32: {upcast / 1e6:.1f}M parameters")
 
 
 def cast_frozen_to_bf16(model):
@@ -1538,9 +1576,10 @@ def cast_frozen_to_bf16(model):
     saved = 0
     for module in decoder.modules():
         # MoE experts (e.g. Qwen4-MoE) keep their weights as 3D nn.Parameters instead of nn.Linear modules
-        is_experts = type(module).__name__.endswith('Experts')
+        is_experts = type(module).__name__.endswith("Experts")
         if (isinstance(module, (nn.Linear, nn.Embedding)) or is_experts) and not any(
-                p.requires_grad for p in module.parameters()):
+            p.requires_grad for p in module.parameters()
+        ):
             saved += sum(p.numel() for p in module.parameters() if p.dtype == torch.float32) * 2
             module.to(torch.bfloat16)
-    print(f'Frozen decoder weights stored in bf16: {saved / 1e9:.1f} GB saved')
+    print(f"Frozen decoder weights stored in bf16: {saved / 1e9:.1f} GB saved")

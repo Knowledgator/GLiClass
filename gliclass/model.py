@@ -340,7 +340,8 @@ class GLiClassBaseModel(nn.Module):  # ):
         label_groups=None,
     ):
         """label_loss_types / label_groups (batch, num_labels): the loss type and task of every label slot
-        (multi-label problems only, see ``task_typed_loss``); without them every slot gets the focal loss."""
+        (multi-label problems only, see ``task_typed_loss``); without them every slot gets the focal loss.
+        """
         loss = None
         if labels is not None:
             if self.config.problem_type is None:
@@ -543,9 +544,7 @@ class GLiClassUniEncoder(GLiClassBaseModel):
         if self.config.normalize_features:
             logits = logits * self.logit_scale.to(classes_embedding.device)
 
-        loss = self.get_loss(
-            logits, labels, classes_embedding, classes_embedding_mask, label_loss_types, label_groups
-        )
+        loss = self.get_loss(logits, labels, classes_embedding, classes_embedding_mask, label_loss_types, label_groups)
         return (logits, loss, pooled_output, classes_embedding, classes_embedding_mask)
 
     def forward(
@@ -742,9 +741,7 @@ class GLiClassEncoderDecoder(GLiClassBaseModel):
         if self.config.normalize_features:
             logits = logits * self.logit_scale.to(classes_embedding.device)
 
-        loss = self.get_loss(
-            logits, labels, classes_embedding, classes_embedding_mask, label_loss_types, label_groups
-        )
+        loss = self.get_loss(logits, labels, classes_embedding, classes_embedding_mask, label_loss_types, label_groups)
 
         if not return_dict:
             output = (logits, *outputs[1:])
@@ -840,9 +837,7 @@ class GLiClassEncoderDecoderCLS(GLiClassBaseModel):
         if self.config.normalize_features:
             logits = logits * self.logit_scale.to(classes_embedding.device)
 
-        loss = self.get_loss(
-            logits, labels, classes_embedding, classes_embedding_mask, label_loss_types, label_groups
-        )
+        loss = self.get_loss(logits, labels, classes_embedding, classes_embedding_mask, label_loss_types, label_groups)
 
         if not return_dict:
             output = (logits, *outputs[1:])
@@ -1118,7 +1113,8 @@ class GLiClassDecoderKV(nn.Module):
                 from transformers.models.embedding_gemma2 import EmbeddingGemma2Model as ModelClass
             else:
                 raise ValueError(
-                    f"multimodal decoder-kv requires Qwen3.5, Qwen4-MoE, Gemma 4 or EmbeddingGemma 2. Got: {config_name}"
+                    "multimodal decoder-kv requires Qwen3.5, Qwen4-MoE, Gemma 4 or EmbeddingGemma 2. "
+                    f"Got: {config_name}"
                 )
         elif config_name == "EmbeddingGemma2Config":
             from transformers.models.embedding_gemma2 import EmbeddingGemma2Model as ModelClass

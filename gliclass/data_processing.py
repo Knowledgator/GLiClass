@@ -6,8 +6,8 @@ import torch
 from torch.utils.data import Dataset
 from torch.nn.utils.rnn import pad_sequence
 
-from .loss_functions import DEFAULT_LOSS, LOSS_TYPE_IDS, normalize_loss_type
 from .multimodal import MEDIA_KEYS, is_processor, collate_media, get_tokenizer, process_multimodal_with_budget
+from .loss_functions import DEFAULT_LOSS, LOSS_TYPE_IDS, normalize_loss_type
 
 TASK_TOKEN = "<<TASK>>"
 
@@ -429,7 +429,8 @@ class GLiClassDataset(Dataset):
         self.shuffle_labels = shuffle_labels
         self.default_loss = normalize_loss_type(default_loss)
         self.task_type_losses = {
-            normalize_task_type(task_type): normalize_loss_type(loss) for task_type, loss in (task_type_losses or {}).items()
+            normalize_task_type(task_type): normalize_loss_type(loss)
+            for task_type, loss in (task_type_losses or {}).items()
         }
         self.typed_losses = self._use_typed_losses()
 
@@ -445,8 +446,10 @@ class GLiClassDataset(Dataset):
         explicit = any(
             "loss" in example or any("loss" in task for task in example.get("tasks", ())) for example in self._data
         )
-        wanted = explicit or self.default_loss != DEFAULT_LOSS or any(
-            loss != DEFAULT_LOSS for loss in self.task_type_losses.values()
+        wanted = (
+            explicit
+            or self.default_loss != DEFAULT_LOSS
+            or any(loss != DEFAULT_LOSS for loss in self.task_type_losses.values())
         )
         if wanted and self.problem_type != "multi_label_classification":
             print("Per-task loss types need problem_type='multi_label_classification'; ignoring them.")
@@ -474,7 +477,9 @@ class GLiClassDataset(Dataset):
         return [item.get("_diversity", {}).get("overall_diversity", 0.5) for item in self._data]
 
     def estimate_lengths(self, batch_size=1000):
-        """Approximate token length of every sample (text + labels + media tokens); only the text is truncated to max_length.
+        """Approximate token length of every sample (text + labels + media tokens).
+
+        Only the text is truncated to max_length.
 
         Used for length-grouped batching; much cheaper than preprocessing every sample (no image decoding).
         """
