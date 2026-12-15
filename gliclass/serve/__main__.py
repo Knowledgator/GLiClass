@@ -275,6 +275,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Text of a /v1/systemone choice criterion shown to the model (default: '{title}: {description}')",
     )
+    process_group.add_argument(
+        "--softmax-temperature",
+        type=float,
+        default=None,
+        help="Softmax temperature of /v1/systemone choice / score / two-criteria noul answers, "
+        "softmax(logits / T) (default: softmax_temperature in the checkpoint's config.json, else 1.0; "
+        "a request may set options.temperature)",
+    )
 
     loop_group = parser.add_argument_group("Anchored looping (default: the checkpoint's config.json)")
     loop_group.add_argument(
@@ -419,6 +427,7 @@ def config_from_args(args: argparse.Namespace) -> GLiClassServeConfig:
         "max_scale_steps": args.max_scale_steps,
         "in_sequence_multitask": args.in_sequence_multitask,
         "systemone_criterion_template": args.systemone_criterion_template,
+        "softmax_temperature": args.softmax_temperature,
         "loop_layers": args.loop_layers,
         "loop_steps": args.loop_steps,
         "loop_beta": args.loop_beta,

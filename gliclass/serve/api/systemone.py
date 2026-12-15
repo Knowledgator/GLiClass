@@ -22,8 +22,9 @@ process engine, so questions share rows and model batches the same way):
 * ``box`` and image ``assets`` are rejected: serving is text-only.
 
 The model scores every label independently. The distribution of a ``choice`` or
-``score`` question is a softmax over the raw logits of its labels, and ``noul``
-with both criteria is the softmax share of "true". A single statement and
+``score`` question is a softmax over the raw logits of its labels, divided by the
+softmax temperature (``options.temperature``), and ``noul`` with both criteria
+is the softmax share of "true". A single statement and
 multi-label criteria keep their independent sigmoid scores. So the row runner
 must return the ``logit`` of every label next to its ``score``.
 
@@ -36,6 +37,12 @@ Extensions (a System One client never sends them):
 * ``options.adapter_id`` -- the LoRA adapter of every question.
 * ``options.loop`` (``true`` / ``false`` / ``null``) -- ``false`` answers without the deployment's
   anchored looping of encoder layers; ``usage.loop`` reports whether it ran.
+* ``options.temperature`` (a number > 0, or ``null``) -- the softmax temperature of this request: the
+  ``choice`` / ``score`` distributions and two-criteria ``noul`` are ``softmax(logits / T)``. ``null`` keeps
+  the deployment's (``--softmax-temperature``, else ``softmax_temperature`` in the checkpoint's config,
+  else 1). It changes no choice, only the probabilities and the values computed from them (``score``,
+  ``confidence``); ``usage.temperature`` reports the one applied. Single statements and multi-label
+  criteria keep their independent sigmoid scores.
 * ``choice`` with ``multi_label: true`` -- every criterion is judged on its own.
   The answer has ``choices`` (the names at or above ``threshold``, possibly
   none), independent ``probabilities`` that do not sum to 1, and the
@@ -65,7 +72,7 @@ if TYPE_CHECKING:
     from .engine import Row, Plan, RowOutput, ProcessEngine
 
 QUESTION_TYPES = ("noul", "choice", "score", "box")
-OPTION_KEYS = frozenset({"multitask", "adapter_id", "loop"})
+OPTION_KEYS = frozenset({"multitask", "adapter_id", "loop", "temperature"})
 NOUL_IDS = ("true", "false")
 MAX_NESTING = 64
 MAX_CHOICES = 255
@@ -138,6 +145,7 @@ class Question:
     type: str
     task: TaskSpec
     multi_label: bool = False
+    temperature: float = 1.0  # softmax temperature of choice / score / two-criteria noul
     legend: list[Any] = field(default_factory=list)  # score: the criteria as sent, by level
 
 
@@ -149,7 +157,9 @@ def item_logit(item: dict[str, Any], name: str) -> float:
     return float(logit)
 
 
-def softmax(logits: list[float]) -> list[float]:
+def softmax(logits: list[float], temperature: float = 1.0) -> list[float]:
+    if temperature != 1.0:
+        logits = [logit / temperature for logit in logits]
     top = max(logits)
     weights = [math.exp(logit - top) for logit in logits]
     total = sum(weights)
@@ -175,13 +185,27 @@ def score_confidence(probabilities: list[float]) -> float:
     return max(0.0, 1.0 - spread / uniform)
 
 
+def check_temperature(value: Any) -> float:
+    """A softmax temperature: a finite number > 0. Raises ``ValueError`` otherwise."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"The softmax temperature must be a finite number > 0, not {value!r}")
+    return float(value)
+
+
 class SystemOneEngine:
     """Validate System One requests, run them through a ``ProcessEngine`` and assemble the answers."""
 
-    def __init__(self, engine: ProcessEngine, *, criterion_template: str = DEFAULT_CRITERION_TEMPLATE) -> None:
+    def __init__(
+        self,
+        engine: ProcessEngine,
+        *,
+        criterion_template: str = DEFAULT_CRITERION_TEMPLATE,
+        softmax_temperature: float = 1.0,
+    ) -> None:
         self.engine = engine
         self.capabilities = engine.capabilities
         self.criterion_template = criterion_template
+        self.softmax_temperature = check_temperature(softmax_temperature)
 
     # -- public -----------------------------------------------------------------------
 
@@ -230,6 +254,7 @@ class SystemOneEngine:
             raise _invalid("'state' must be a string, an object or an array", "state")
         _check_json(state, "state")
         options = self.parse_options(body.get("options"))
+        temperature = self.parse_temperature(body.get("options"))
         raw_questions = body["questions"]
         if not isinstance(raw_questions, dict) or not raw_questions:
             raise _invalid("'questions' must be a non-empty object", "questions")
@@ -237,6 +262,8 @@ class SystemOneEngine:
         if max_tasks and len(raw_questions) > max_tasks:
             raise _invalid(f"At most {max_tasks} questions are allowed per request", "questions")
         questions = [self.parse_question(name, raw, options) for name, raw in raw_questions.items()]
+        for question in questions:
+            question.temperature = temperature
 
         rendered = render_value(state)
         limit = self.capabilities.limit("max_input_chars")
@@ -279,6 +306,16 @@ class SystemOneEngine:
                 raise _invalid("'loop' must be a boolean or null", "options", "loop")
             options.loop = loop
         return options
+
+    def parse_temperature(self, raw: Any) -> float:
+        """``options.temperature``, else the deployment's."""
+        value = raw.get("temperature") if isinstance(raw, dict) else None
+        if value is None:
+            return self.softmax_temperature
+        try:
+            return check_temperature(value)
+        except ValueError:
+            raise _invalid("'temperature' must be a number greater than 0, or null", "options", "temperature") from None
 
     def parse_question(self, name: str, raw: Any, options: Options) -> Question:
         loc = ("questions", name)
@@ -426,6 +463,7 @@ class SystemOneEngine:
                 "rows": len({id(ref.row) for ref in plan.refs}),
                 "multitask": any(ref.offset is not None for ref in plan.refs),
                 "loop": self.engine.uses_loop(plan.parsed),
+                "temperature": questions[0].temperature if questions else self.softmax_temperature,
             },
         }
 
@@ -434,7 +472,7 @@ class SystemOneEngine:
         ids = [label.id for label in question.task.labels]
         by_id = dict(zip(ids, scores, strict=True))
         if "true" in by_id and "false" in by_id:
-            value = softmax(logits)[ids.index("true")]
+            value = softmax(logits, question.temperature)[ids.index("true")]
         elif "true" in by_id:
             value = by_id["true"]
         else:
@@ -452,7 +490,7 @@ class SystemOneEngine:
                 "probabilities": dict(zip(names, scores, strict=True)),
                 "threshold": threshold,
             }
-        probabilities = softmax(logits)
+        probabilities = softmax(logits, question.temperature)
         best = max(range(len(names)), key=probabilities.__getitem__)  # ties keep the request's order
         return {
             "type": "choice",
@@ -463,7 +501,7 @@ class SystemOneEngine:
 
     @staticmethod
     def score_answer(question: Question, scores: list[float], logits: list[float]) -> dict[str, Any]:  # noqa: ARG004
-        probabilities = softmax(logits)
+        probabilities = softmax(logits, question.temperature)
         return {
             "type": "score",
             "score": sum(level * probability for level, probability in enumerate(probabilities)),

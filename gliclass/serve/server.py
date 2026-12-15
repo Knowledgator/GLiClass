@@ -609,8 +609,13 @@ class GLiClassServer:
         """Request translator and answer assembler of ``/v1/systemone``."""
         engine = self.__dict__.get("_systemone_engine")
         if engine is None:
+            temperature = self.config.softmax_temperature
+            if temperature is None:
+                temperature = getattr(self.model.config, "softmax_temperature", None) or 1.0
             engine = self.__dict__["_systemone_engine"] = SystemOneEngine(
-                self.process_engine, criterion_template=self.config.systemone_criterion_template
+                self.process_engine,
+                criterion_template=self.config.systemone_criterion_template,
+                softmax_temperature=temperature,
             )
         return engine
 

@@ -61,6 +61,10 @@ class GLiClassServeConfig:
     # System One API (``{route_prefix}/v1/systemone``): text of a ``choice`` criterion shown to the
     # model; {title} is its name. A criterion without a description is shown by its name alone.
     systemone_criterion_template: str = "{title}: {description}"
+    # Softmax temperature of the System One ``choice`` / ``score`` / two-criteria ``noul`` answers:
+    # softmax(logits / T). None uses ``softmax_temperature`` of the checkpoint's config.json, else 1.0.
+    # A request overrides it with ``options.temperature``.
+    softmax_temperature: float | None = None
 
     # Anchored looping of the text encoder's layers (gliclass/looping.py). None keeps the checkpoint's own
     # value (its config.json); loop_steps: 1 turns looping off. A request turns it off for itself with
@@ -115,6 +119,10 @@ class GLiClassServeConfig:
 
         validate_template(self.label_template)
         validate_template(self.systemone_criterion_template)
+        if self.softmax_temperature is not None:
+            from .api.systemone import check_temperature
+
+            self.softmax_temperature = check_temperature(self.softmax_temperature)
         self._validate_loop()
         if self.max_batch_size not in self.precompiled_batch_sizes:
             self.precompiled_batch_sizes = sorted(set(self.precompiled_batch_sizes) | {self.max_batch_size})
