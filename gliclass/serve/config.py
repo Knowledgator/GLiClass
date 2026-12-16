@@ -65,6 +65,12 @@ class GLiClassServeConfig:
     # softmax(logits / T). None uses ``softmax_temperature`` of the checkpoint's config.json, else 1.0.
     # A request overrides it with ``options.temperature``.
     softmax_temperature: float | None = None
+    # Images in the System One ``state`` (``image_url`` parts; multi-modal checkpoints only).
+    max_images: int = 8  # per request; 0: unlimited
+    max_image_pixels: int = 50_000_000  # per image, checked before it is decoded; 0: unlimited
+    # Larger images are downscaled to at most this many tokens (Qwen-VL style processors). None keeps the
+    # checkpoint's own limit. Images, text and labels must fit ``max_model_len`` together.
+    max_image_tokens: int | None = None
 
     # Anchored looping of the text encoder's layers (gliclass/looping.py). None keeps the checkpoint's own
     # value (its config.json); loop_steps: 1 turns looping off. A request turns it off for itself with

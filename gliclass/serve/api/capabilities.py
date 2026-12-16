@@ -45,6 +45,8 @@ class Capabilities:
     # The deployment loops text-encoder layers (anchored looping); a request may turn it off with
     # ``options.loop: false``.
     loop_enabled: bool = False
+    # ``/v1/systemone`` accepts ``image_url`` parts in its ``state`` (the process API is text-only).
+    systemone_images: bool = False
 
     def __post_init__(self) -> None:
         if self.in_sequence_multitask:
@@ -81,6 +83,7 @@ class Capabilities:
                 "score_scale": "step_labels",
                 "max_scale_steps": self.max_scale_steps,
                 "loop": self.loop_enabled,
+                "systemone_images": self.systemone_images,
             },
         }
 
@@ -92,6 +95,7 @@ def capabilities_from_config(
     max_num_classes: int | None = None,
     multitask_supported: bool = False,
     loop_enabled: bool = False,
+    systemone_images: bool = False,
 ) -> Capabilities:
     """Capabilities of a GLiClass deployment from its serve config.
 
@@ -123,4 +127,5 @@ def capabilities_from_config(
         multitask_supported=multitask_supported,
         max_scale_steps=int(getattr(config, "max_scale_steps", 21)),
         loop_enabled=loop_enabled,
+        systemone_images=systemone_images,
     )

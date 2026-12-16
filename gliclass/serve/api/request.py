@@ -111,6 +111,8 @@ class ParsedRequest:
     rendered: RenderedInput
     tasks: list[TaskSpec]
     options: Options
+    images: list[Any] = field(default_factory=list)  # PIL images, shown to the model before the text
+    image_tokens: int = 0  # tokens of all images
 
 
 def _threshold(value: Any, where: str) -> float:

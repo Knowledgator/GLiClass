@@ -19,7 +19,14 @@ process engine, so questions share rows and model batches the same way):
 * ``score`` -- an ordered rubric (``criteria``: 1-10 levels). ``score`` is the
   probability-weighted mean of the level numbers; ``confidence`` is one minus
   the spread around the most likely level, relative to a uniform distribution.
-* ``box`` and image ``assets`` are rejected: serving is text-only.
+* ``box`` questions and ``assets`` are rejected.
+
+Images: on a multi-modal checkpoint the ``state`` may hold ``image_url`` parts with base64 data URLs::
+
+    "state": ["Product photo:", {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}}]
+
+They are shown to the model before the text, in state order (see ``images.py``), and every question sees all of
+them. Their tokens count towards the model window and ``usage.input_tokens``. A text-only deployment rejects them.
 
 The model scores every label independently. The distribution of a ``choice`` or
 ``score`` question is a softmax over the raw logits of its labels, divided by the
@@ -62,6 +69,7 @@ from typing import TYPE_CHECKING, Any
 from dataclasses import field, dataclass
 
 from .errors import APIError
+from .images import ImageError, ImageSupport, split_images, load_state_images
 from .labels import Label, render_label
 from .render import render_value
 from .request import Options, TaskSpec, ParsedRequest
@@ -201,10 +209,12 @@ class SystemOneEngine:
         *,
         criterion_template: str = DEFAULT_CRITERION_TEMPLATE,
         softmax_temperature: float = 1.0,
+        images: ImageSupport | None = None,
     ) -> None:
         self.engine = engine
         self.capabilities = engine.capabilities
         self.criterion_template = criterion_template
+        self.images = images
         self.softmax_temperature = check_temperature(softmax_temperature)
 
     # -- public -----------------------------------------------------------------------
@@ -248,7 +258,7 @@ class SystemOneEngine:
         if model not in self.capabilities.model_ids():
             raise SystemOneError(400, f"Model {model!r} is not served here; see GET /v1/models")
         if body.get("assets") is not None:
-            raise _invalid("Image assets are not supported: this deployment is text-only", "assets")
+            raise _invalid("'assets' are not supported; send images as 'image_url' parts of 'state'", "assets")
         state = body["state"]
         if not _is_content(state):
             raise _invalid("'state' must be a string, an object or an array", "state")
@@ -265,6 +275,8 @@ class SystemOneEngine:
         for question in questions:
             question.temperature = temperature
 
+        state, image_parts = split_images(state)
+        images = self.load_images(image_parts)
         rendered = render_value(state)
         limit = self.capabilities.limit("max_input_chars")
         if limit and len(rendered.text) > limit:
@@ -275,10 +287,40 @@ class SystemOneEngine:
                     "message": f"The state renders to {len(rendered.text)} characters; the limit is {limit}",
                 },
             )
+        if images:
+            self.check_reserved_tokens(rendered.text, questions)
         parsed = ParsedRequest(
-            model=self.capabilities.model, rendered=rendered, tasks=[q.task for q in questions], options=options
+            model=self.capabilities.model,
+            rendered=rendered,
+            tasks=[q.task for q in questions],
+            options=options,
+            images=images,
+            image_tokens=sum(self.images.count_tokens(image) for image in images) if images else 0,
         )
         return parsed, questions
+
+    def load_images(self, parts: list[tuple[tuple, Any]]) -> list[Any]:
+        """The decoded images of the state's ``image_url`` parts."""
+        if not parts:
+            return []
+        if self.images is None:
+            raise _invalid("Images are not supported: this deployment is text-only", "state", *parts[0][0])
+        try:
+            return load_state_images(parts, self.images)
+        except ImageError as exc:
+            raise _invalid(str(exc), "state", *exc.path) from exc
+
+    def check_reserved_tokens(self, text: str, questions: list[Question]) -> None:
+        """Reject media tokens written out in a request with images: the model would look for their image."""
+        places = [(text, ("state",))]
+        for question in questions:
+            where = ("questions", question.name)
+            places.append((question.task.instruction or "", (*where, "instructions")))
+            places += [(label.text, where) for label in question.task.labels]
+        for value, loc in places:
+            for token in self.images.reserved_tokens:
+                if token in value:
+                    raise _invalid(f"The text must not contain the reserved token {token!r}", *loc)
 
     @staticmethod
     def parse_options(raw: Any) -> Options:
@@ -329,7 +371,7 @@ class SystemOneEngine:
         if kind not in QUESTION_TYPES:
             raise _invalid(f"Unknown question type {kind!r}; expected one of {', '.join(QUESTION_TYPES)}", *loc, "type")
         if kind == "box":
-            raise _invalid("'box' questions are not supported: this deployment is text-only", *loc, "type")
+            raise _invalid("'box' questions are not supported", *loc, "type")
         instructions = raw.get("instructions")
         if instructions is not None and not _is_content(instructions):
             raise _invalid("'instructions' must be a string, an object, an array or null", *loc, "instructions")
