@@ -100,3 +100,103 @@ def focal_loss_with_logits(
         raise ValueError(
             f"Invalid value for argument 'reduction': '{reduction}'. Supported reduction modes: 'none', 'mean', 'sum'"
         )
+
+
+# Per-label loss types: every label slot of a batch is trained with one of these losses.
+LOSS_TYPES = ("focal", "bce", "ce")
+LOSS_TYPE_IDS = {name: index for index, name in enumerate(LOSS_TYPES)}
+LOSS_TYPE_ALIASES = {
+    "focal_loss": "focal",
+    "binary_cross_entropy": "bce",
+    "sigmoid": "bce",
+    "cross_entropy": "ce",
+    "softmax": "ce",
+}
+DEFAULT_LOSS = "focal"
+
+
+def normalize_loss_type(name) -> str:
+    """Canonical name of a loss type ('focal', 'bce' or 'ce')."""
+    key = str(name).strip().lower().replace("-", "_")
+    key = LOSS_TYPE_ALIASES.get(key, key)
+    if key not in LOSS_TYPE_IDS:
+        raise ValueError(f"Unknown loss type {name!r}: choose one of {', '.join(LOSS_TYPES)}")
+    return key
+
+
+def task_typed_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    valid: torch.Tensor,
+    loss_types: torch.Tensor,
+    groups: torch.Tensor,
+    alpha: float = 0.25,
+    gamma: float = 2,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Loss of every example when each label slot has its own loss type.
+
+    Args:
+        logits, targets: (batch, num_labels); targets are 0 / 1 (or soft) per label.
+        valid: (batch, num_labels) bool, the real label slots.
+        loss_types: (batch, num_labels) ids of LOSS_TYPES per slot:
+            focal - focal loss with ``alpha`` / ``gamma`` (a sigmoid per label)
+            bce   - plain binary cross-entropy (a sigmoid per label)
+            ce    - cross-entropy of a softmax over the slots of the same group (task) that are 'ce';
+                    the targets are normalized to a distribution. A group without a positive label
+                    cannot be trained with a softmax: its slots get the focal loss instead.
+        groups: (batch, num_labels) task index of every slot.
+
+    Returns:
+        (loss_sum, units), both (batch,): the summed loss of each example and how many terms it has
+        (one per focal / bce slot, one per 'ce' group), so callers can sum or average.
+    """
+    logits = logits.float()
+    targets = targets.float()
+    valid = valid.bool()
+    loss_types = loss_types.to(logits.device).long()
+    groups = groups.to(logits.device).long().clamp_min(0)
+
+    ce_slots = valid & loss_types.eq(LOSS_TYPE_IDS["ce"])
+    loss_sum = logits.new_zeros(logits.shape[0])
+    units = logits.new_zeros(logits.shape[0])
+
+    if ce_slots.any():
+        num_groups = int(groups[ce_slots].max().item()) + 1
+        group_ids = torch.arange(num_groups, device=logits.device).view(1, -1, 1)
+        member = ce_slots.unsqueeze(1) & groups.unsqueeze(1).eq(group_ids)  # (batch, groups, labels)
+        group_targets = targets.unsqueeze(1) * member
+        positive_mass = group_targets.sum(-1)  # (batch, groups)
+        trainable = positive_mass > 0
+        group_logits = logits.unsqueeze(1).masked_fill(~member, float("-inf"))
+        log_norm = torch.logsumexp(group_logits, dim=-1, keepdim=True)
+        log_probs = (logits.unsqueeze(1) - log_norm).masked_fill(~member, 0.0)
+        group_loss = -(group_targets * log_probs).sum(-1) / positive_mass.clamp_min(1e-12)
+        group_loss = torch.where(trainable, group_loss, torch.zeros_like(group_loss))
+        loss_sum = loss_sum + group_loss.sum(-1)
+        units = units + trainable.sum(-1)
+        # 'ce' slots of groups without a positive label fall back to the focal loss
+        fallback = (member & ~trainable.unsqueeze(-1)).any(1)
+        ce_slots = ce_slots & ~fallback
+    else:
+        fallback = torch.zeros_like(valid)
+
+    focal_slots = (valid & loss_types.eq(LOSS_TYPE_IDS["focal"])) | fallback
+    bce_slots = valid & loss_types.eq(LOSS_TYPE_IDS["bce"])
+    if focal_slots.any():
+        focal = focal_loss_with_logits(logits, targets, alpha, gamma, "none")
+        loss_sum = loss_sum + (focal * focal_slots).sum(-1)
+        units = units + focal_slots.sum(-1)
+    if bce_slots.any():
+        bce = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
+        loss_sum = loss_sum + (bce * bce_slots).sum(-1)
+        units = units + bce_slots.sum(-1)
+    return loss_sum, units
+
+
+def align_label_slots(tensor: torch.Tensor | None, num_labels: int) -> torch.Tensor | None:
+    """Cut or zero-pad a (batch, labels) per-slot tensor to num_labels slots."""
+    if tensor is None or tensor.shape[-1] == num_labels:
+        return tensor
+    if tensor.shape[-1] > num_labels:
+        return tensor[..., :num_labels]
+    return F.pad(tensor, (0, num_labels - tensor.shape[-1]))

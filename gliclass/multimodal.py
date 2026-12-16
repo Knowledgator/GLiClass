@@ -10,6 +10,7 @@ into those positions. Placeholders are matched to media in order, so the i-th im
 """
 
 import os
+import json
 
 import torch
 from transformers.processing_utils import ProcessorMixin
@@ -27,6 +28,87 @@ MEDIA_KEYS = (
 )
 # Padding values for trailing dims of media tensors that differ between samples ((-1, -1) = padded patch).
 MEDIA_PAD_VALUES = {"image_position_ids": -1, "video_position_ids": -1}
+
+
+COMPAT_TOKENIZER_SUBFOLDER = "tokenizer-compat"
+
+
+def _repo_file(name_or_path, filename, subfolder=None):
+    """Local path of a repository file (downloaded if needed), or None if the repository has no such file."""
+    from transformers.utils import cached_file
+
+    try:
+        return cached_file(
+            name_or_path,
+            filename,
+            subfolder=subfolder or "",
+            _raise_exceptions_for_missing_entries=False,
+            _raise_exceptions_for_connection_errors=False,
+        )
+    except OSError:  # neither a local directory nor a valid repository id; loading reports the real error
+        return None
+
+
+def resolve_tokenizer_subfolder(name_or_path, tokenizer_subfolder=None):
+    """The subfolder to load the tokenizer from.
+
+    Some backbones ship a tokenizer that needs trust_remote_code (Qwen4: a tiktoken-based Qwen4Tokenizer) next to
+    a conventional Hugging Face copy in tokenizer-compat/. GLiClass uses the conventional one: it produces the same
+    token ids for GLiClass inputs, needs no remote code, and supports added tokens, which Qwen4Tokenizer does not.
+    An explicit tokenizer_subfolder wins; "" means the repository root.
+    """
+    if tokenizer_subfolder is not None:
+        return tokenizer_subfolder or None
+    config_file = _repo_file(name_or_path, "tokenizer_config.json")
+    if not config_file:
+        return None
+    with open(config_file) as f:
+        needs_remote_code = "auto_map" in json.load(f)
+    if needs_remote_code and _repo_file(name_or_path, "tokenizer_config.json", COMPAT_TOKENIZER_SUBFOLDER):
+        return COMPAT_TOKENIZER_SUBFOLDER
+    return None
+
+
+def load_processor(name_or_path, multimodal=False, tokenizer_subfolder=None, max_image_tokens=None):
+    """Tokenizer (text) or processor (multimodal) of a backbone, without trust_remote_code.
+
+    For a backbone whose processor needs remote code (Qwen4: Qwen4VLProcessor) the multimodal processor is the
+    built-in Qwen3VLProcessor around the conventional tokenizer and the repository's image / video processors.
+    It gives the same pixel values and image tokens as the original (<|vision_start|>, grid // merge_size**2 x
+    <|image_pad|>, <|vision_end|>). Videos use transformers' Qwen3-VL timestamp format.
+
+    max_image_tokens downscales larger images to at most that many image tokens (None: the repository's limit).
+    """
+    from transformers import AutoProcessor, AutoTokenizer
+
+    subfolder = resolve_tokenizer_subfolder(name_or_path, tokenizer_subfolder)
+    tokenizer_kwargs = {"subfolder": subfolder} if subfolder else {}
+    if not multimodal:
+        return AutoTokenizer.from_pretrained(name_or_path, **tokenizer_kwargs)
+    if subfolder is None:
+        processor = AutoProcessor.from_pretrained(name_or_path)
+        image_processor = getattr(processor, "image_processor", None)
+    else:
+        from transformers import Qwen3VLProcessor, AutoImageProcessor, AutoVideoProcessor
+
+        tokenizer = AutoTokenizer.from_pretrained(name_or_path, **tokenizer_kwargs)
+        image_processor = AutoImageProcessor.from_pretrained(name_or_path)
+        if not hasattr(image_processor, "merge_size"):
+            raise ValueError(
+                f"{name_or_path}: a processor can only be assembled for Qwen-VL style backbones "
+                f"(got {type(image_processor).__name__})"
+            )
+        processor = Qwen3VLProcessor(
+            image_processor=image_processor,
+            tokenizer=tokenizer,
+            video_processor=AutoVideoProcessor.from_pretrained(name_or_path),
+            chat_template=tokenizer.chat_template,
+        )
+    if max_image_tokens is not None and hasattr(image_processor, "merge_size"):
+        # one image token = merge_size**2 patches
+        token_pixels = (image_processor.patch_size * image_processor.merge_size) ** 2
+        image_processor.size = {**dict(image_processor.size), "longest_edge": max_image_tokens * token_pixels}
+    return processor
 
 
 def is_processor(obj) -> bool:

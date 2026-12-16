@@ -257,32 +257,22 @@ class DecoderKVScorer(nn.Module):
     3. Extracts text repr from last <<SEP>> before labels
     4. Extracts label repr from each <<LABEL>> token
     5. Computes scores via MLP (concat text + label)
+
+    With config.scorer_encoder_num_layers = 0 there is no scorer_encoder: the (layer-normalized) decoder states go
+    straight to steps 3-5, a plain MLP head. The backbone should then be bidirectional, as nothing else lets a
+    label see the labels after it.
     """
 
     def __init__(self, config, **kwargs):
         super().__init__()
         self.config = config
-
-        from transformers import DebertaV2Config
-        from transformers.models.deberta_v2.modeling_deberta_v2 import DebertaV2Encoder
-
-        num_layers = getattr(config, "scorer_encoder_num_layers", 2)
-        num_heads = max(1, config.hidden_size // 64)
-
-        encoder_config = DebertaV2Config(
-            hidden_size=config.hidden_size,
-            num_hidden_layers=num_layers,
-            num_attention_heads=num_heads,
-            intermediate_size=config.hidden_size * 4,
-            relative_attention=True,
-            pos_att_type=["p2c", "c2p"],
-            max_relative_positions=512,
-        )
-        self.scorer_encoder = DebertaV2Encoder(encoder_config)
-        if os.environ.get("USE_FLASHDEBERTA", "") and IS_FLASHDEBERTA:
-            print("Using FlashDeberta backend for the scorer encoder.")
-            for layer in self.scorer_encoder.layer:
-                layer.attention.self = ScorerFlashSelfAttention(encoder_config)
+        if getattr(config, "scorer_encoder_num_layers", 2) > 0:
+            self._init_encoder(config)
+        else:
+            if getattr(config, "recurrent_steps", 1) > 1:
+                raise ValueError("recurrent_steps > 1 reasons with the scorer encoder: scorer_encoder_num_layers=0.")
+            self.scorer_encoder = None
+            self.input_norm = nn.LayerNorm(config.hidden_size)
 
         self.text_projector = nn.Linear(config.hidden_size, config.hidden_size)
         self.label_projector = nn.Linear(config.hidden_size, config.hidden_size)
@@ -309,6 +299,28 @@ class DecoderKVScorer(nn.Module):
         self.read_text = self.recurrent and getattr(config, "recurrent_read_text", False)
         if self.recurrent:
             self.reasoning_cell = RecurrentReasoningCell(config.hidden_size, read_text=self.read_text)
+
+    def _init_encoder(self, config):
+        from transformers import DebertaV2Config
+        from transformers.models.deberta_v2.modeling_deberta_v2 import DebertaV2Encoder
+
+        num_layers = getattr(config, "scorer_encoder_num_layers", 2)
+        num_heads = max(1, config.hidden_size // 64)
+
+        encoder_config = DebertaV2Config(
+            hidden_size=config.hidden_size,
+            num_hidden_layers=num_layers,
+            num_attention_heads=num_heads,
+            intermediate_size=config.hidden_size * 4,
+            relative_attention=True,
+            pos_att_type=["p2c", "c2p"],
+            max_relative_positions=512,
+        )
+        self.scorer_encoder = DebertaV2Encoder(encoder_config)
+        if os.environ.get("USE_FLASHDEBERTA", "") and IS_FLASHDEBERTA:
+            print("Using FlashDeberta backend for the scorer encoder.")
+            for layer in self.scorer_encoder.layer:
+                layer.attention.self = ScorerFlashSelfAttention(encoder_config)
 
     def _extract_representations(self, hidden_states, input_ids, attention_mask):
         """
@@ -365,6 +377,8 @@ class DecoderKVScorer(nn.Module):
         return step_logits[-1]
 
     def _encode(self, hidden_states, attention_mask):
+        if self.scorer_encoder is None:
+            return self.input_norm(hidden_states)
         return self.scorer_encoder(hidden_states, attention_mask=attention_mask, return_dict=True).last_hidden_state
 
     def _valid_label_mask(self, input_ids, attention_mask, num_labels):

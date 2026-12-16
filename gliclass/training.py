@@ -1,4 +1,5 @@
 import os
+import math
 from typing import Any, Dict, List, Tuple, Callable
 from dataclasses import field, dataclass
 
@@ -14,9 +15,13 @@ from transformers.trainer import (
     get_parameter_names,
     is_sagemaker_mp_enabled,
 )
+from torch.optim.optimizer import Optimizer
 
 from .utils import default_f1_reward, is_module_available
 from .pipeline import ZeroShotClassificationPipeline
+from .multimodal import get_tokenizer
+from .bidirectional import backward_gates
+from .data_processing import TASK_TOKEN
 
 if is_module_available("apex"):
     from apex import amp
@@ -27,6 +32,27 @@ else:
     amp = None
 
 ALL_LAYERNORM_LAYERS = [nn.LayerNorm, nn.RMSNorm]
+
+_training_thread_pinned = []  # non-empty once pinned (a list, so no `global` is needed)
+
+
+def pin_training_thread() -> None:
+    """Pin the training thread to the CPU core in GLICLASS_PIN_CORE (unset: no pinning).
+
+    The forward pass (this thread) and the backward pass (the autograd thread, which inherits the affinity when it
+    starts) take turns. On separate cores each one idles half of the time, and a power-saving CPU governor keeps
+    both at a low clock: launching GPU kernels gets 3-4x slower. Sharing one core keeps that core at full speed.
+    Call it before the first backward pass.
+    """
+    core = os.environ.get("GLICLASS_PIN_CORE")
+    if _training_thread_pinned or not core or not hasattr(os, "sched_setaffinity"):
+        return
+    _training_thread_pinned.append(True)
+    all_cores = os.sched_getaffinity(0)
+    # DataLoader workers forked later (e.g. for evaluation) must not crowd onto the same core
+    os.register_at_fork(after_in_child=lambda: os.sched_setaffinity(0, all_cores))
+    os.sched_setaffinity(0, {int(core)})
+    print(f"Training thread pinned to CPU core {core}")
 
 
 class EWC:
@@ -269,6 +295,185 @@ class EWC:
             self._normalize_fisher()
 
 
+class CPUOffloadAdamW(Optimizer):
+    """AdamW with fp32 master weights and optimizer state on the CPU, for backbones too large to fine-tune on one GPU.
+
+    The GPU holds the large trainable weights in bf16 only. Per large parameter the CPU holds an fp32 master copy, an
+    fp32 gradient accumulator and the Adam moments. An optimizer step moves the gradients to the CPU, runs fused AdamW
+    on the masters and writes the masters back to the GPU rounded to bf16, so updates smaller than the bf16 resolution
+    still add up in the masters. Parameters that are not bf16 (norms, small tensors, new heads) are stepped on the GPU
+    by a regular AdamW.
+
+    Gradients:
+        offload_gradients=False  bf16 gradients accumulate on the GPU and move to the CPU once per optimizer step.
+        offload_gradients=True   every parameter's gradient moves to the CPU accumulator (fp32) as soon as backward
+                                 has produced it and is freed on the GPU: no gradient memory on the GPU, but one
+                                 transfer of all gradients per backward pass. Gradient clipping then happens here
+                                 (max_grad_norm), since the trainer no longer sees the gradients.
+
+    The CPU masters and Adam moments are not part of state_dict() (hundreds of GB for a 35B backbone): a resumed run
+    starts them again from the checkpoint's weights.
+    """
+
+    def __init__(
+        self,
+        params,
+        lr: float = 1e-3,
+        betas=(0.9, 0.999),
+        eps: float = 1e-8,
+        weight_decay: float = 0.01,
+        offload_gradients: bool = False,
+        max_grad_norm: float | None = None,
+    ):
+        # Optimizer.__init__ is skipped on purpose (as in torchao's CPUOffloadOptimizer): the two inner optimizers
+        # own the parameter groups; subclassing keeps LR schedulers and accelerate working.
+        groups = list(params)
+        if groups and not isinstance(groups[0], dict):
+            groups = [{"params": groups}]
+        adam_kwargs = {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay}
+        self.defaults = dict(adam_kwargs)
+        self.offload_gradients = offload_gradients
+        self.max_grad_norm = max_grad_norm
+
+        self._host = {}  # device parameter -> fp32 master on the CPU (its .grad is the accumulator)
+        self._stage = {}  # device parameter -> pinned CPU buffer in the device dtype, for both transfer directions
+        self._pending = {}  # device parameter -> event of a gradient transfer that is not accumulated yet
+        self._accumulated = set()  # device parameters whose accumulator holds gradients of the current step
+        host_groups, device_groups = [], []
+        for group in groups:
+            options = {key: value for key, value in group.items() if key != "params"}
+            host_params, device_params = [], []
+            for param in group["params"]:
+                if not param.requires_grad:
+                    continue
+                if param.is_cuda and param.dtype == torch.bfloat16:
+                    host = param.detach().to("cpu", torch.float32)
+                    host.grad = torch.zeros_like(host)
+                    self._host[param] = host
+                    self._stage[param] = torch.empty(param.shape, dtype=param.dtype).pin_memory()
+                    host_params.append(host)
+                    if offload_gradients:
+                        param.register_post_accumulate_grad_hook(self._offload_hook)
+                else:
+                    device_params.append(param)
+            if host_params:
+                host_groups.append({**options, "params": host_params})
+            if device_params:
+                device_groups.append({**options, "params": device_params})
+        if not host_groups:
+            raise ValueError("CPUOffloadAdamW found no trainable bf16 CUDA parameters to offload.")
+
+        self._stream = torch.cuda.Stream()
+        self.host_optimizer = torch.optim.AdamW(host_groups, fused=True, **adam_kwargs)
+        self.device_optimizer = torch.optim.AdamW(device_groups, **adam_kwargs) if device_groups else None
+        offloaded = sum(host.numel() for host in self._host.values())
+        print(
+            f"CPUOffloadAdamW: {offloaded / 1e9:.2f}B parameters in {len(self._host)} tensors have fp32 masters and "
+            f"Adam state on the CPU (~{offloaded * 18 / 1e9:.0f} GB RAM); gradients "
+            + ("move to the CPU after every backward pass" if offload_gradients else "accumulate on the GPU")
+        )
+
+    @property
+    def param_groups(self):
+        groups = list(self.host_optimizer.param_groups)
+        if self.device_optimizer is not None:
+            groups += self.device_optimizer.param_groups
+        return groups
+
+    def _send_grad(self, param):
+        """Start the asynchronous copy of param.grad into its pinned staging buffer."""
+        self._stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self._stream):
+            self._stage[param].copy_(param.grad, non_blocking=True)
+        self._pending[param] = self._stream.record_event()
+
+    def _accumulate(self, param):
+        """Add a transferred gradient to the fp32 accumulator of the master."""
+        event = self._pending.pop(param, None)
+        if event is None:
+            return
+        event.synchronize()
+        host = self._host[param]
+        if param in self._accumulated:
+            host.grad.add_(self._stage[param].float())
+        else:
+            host.grad.copy_(self._stage[param])
+            self._accumulated.add(param)
+
+    def _offload_hook(self, param):
+        if param.grad is None:
+            return
+        self._accumulate(param)  # the staging buffer may still hold the previous backward pass
+        self._send_grad(param)
+        param.grad.record_stream(self._stream)
+        param.grad = None
+
+    def _clip(self):
+        device_grads = []
+        if self.device_optimizer is not None:
+            device_grads = [
+                p.grad for g in self.device_optimizer.param_groups for p in g["params"] if p.grad is not None
+            ]
+        total = sum(float(self._host[param].grad.norm()) ** 2 for param in self._accumulated)
+        total += sum(float(grad.float().norm()) ** 2 for grad in device_grads)
+        norm = total**0.5
+        if norm > self.max_grad_norm:
+            scale = self.max_grad_norm / (norm + 1e-6)
+            for param in self._accumulated:
+                self._host[param].grad.mul_(scale)
+            for grad in device_grads:
+                grad.mul_(scale)
+        self.last_grad_norm = norm
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = closure() if closure is not None else None
+
+        if not self.offload_gradients:
+            for param in self._host:
+                if param.grad is not None:
+                    self._send_grad(param)
+        for param in list(self._pending):
+            self._accumulate(param)
+        if self.offload_gradients and self.max_grad_norm:
+            self._clip()
+
+        if self.device_optimizer is not None:
+            self.device_optimizer.step()
+
+        # A master without a gradient in this step must not move (weight decay, momentum): hide its accumulator
+        skipped = [host for param, host in self._host.items() if param not in self._accumulated]
+        saved = [host.grad for host in skipped]
+        for host in skipped:
+            host.grad = None
+        self.host_optimizer.step()
+        for host, grad in zip(skipped, saved):
+            host.grad = grad
+
+        for param in self._accumulated:
+            stage = self._stage[param]
+            stage.copy_(self._host[param])  # fp32 master -> bf16
+            with torch.cuda.stream(self._stream):
+                param.copy_(stage, non_blocking=True)
+        self._stream.synchronize()  # weights are on the GPU before the next forward pass
+        self._accumulated.clear()
+        return loss
+
+    def zero_grad(self, set_to_none: bool = True):
+        # CPU accumulators are overwritten by the first gradient of the next step
+        for param in self._host:
+            param.grad = None
+        if self.device_optimizer is not None:
+            self.device_optimizer.zero_grad(set_to_none=set_to_none)
+
+    def state_dict(self):
+        return {"device": self.device_optimizer.state_dict() if self.device_optimizer is not None else None}
+
+    def load_state_dict(self, state_dict):
+        if self.device_optimizer is not None and state_dict.get("device") is not None:
+            self.device_optimizer.load_state_dict(state_dict["device"])
+
+
 @dataclass
 class TrainingArguments(transformers.TrainingArguments):
     cache_dir: str | None = field(default=None)
@@ -301,6 +506,21 @@ class TrainingArguments(transformers.TrainingArguments):
         metadata={
             "help": "Save optimizer/scheduler state in checkpoints. Set False for large models to save disk space."
         },
+    )
+    save_trainable_only: bool = field(
+        default=False,
+        metadata={"help": "Checkpoints hold only the parameters that train (trainable.safetensors), e.g. LoRA."},
+    )
+    cpu_offload_optimizer: bool = field(
+        default=False,
+        metadata={
+            "help": "AdamW with fp32 master weights and state on the CPU for the bf16 parameters on the GPU "
+            "(see CPUOffloadAdamW); `optim` is ignored."
+        },
+    )
+    cpu_offload_gradients: bool = field(
+        default=False,
+        metadata={"help": "With cpu_offload_optimizer: move gradients to the CPU after every backward pass."},
     )
 
 
@@ -461,6 +681,7 @@ class Trainer(transformers.Trainer):
         Return:
             `torch.Tensor`: The tensor with training loss on this batch.
         """
+        pin_training_thread()
         model.train()
         try:
             if "labels_text" in inputs:
@@ -471,6 +692,10 @@ class Trainer(transformers.Trainer):
 
             with self.compute_loss_context_manager():
                 loss = self.compute_loss(model, inputs)
+
+            if getattr(self.args, "train_sampling_strategy", None) == "batch_rebalance":
+                # micro-batches differ in size: weight their mean losses so that every record counts the same
+                loss = loss * (inputs["input_ids"].shape[0] / self.args.train_batch_size)
 
             del inputs
 
@@ -552,6 +777,19 @@ class Trainer(transformers.Trainer):
         except Exception as e:
             print(f"An error occurred during prediction step: {e!s}")
             return (None, None, None)
+
+    def save_model(self, output_dir: str | None = None, _internal_call: bool = False) -> None:
+        if not (self.args.save_trainable_only and _internal_call):
+            return super().save_model(output_dir, _internal_call=_internal_call)
+        from safetensors.torch import save_file
+
+        os.makedirs(output_dir, exist_ok=True)
+        trainable = {
+            name: param.detach().cpu().contiguous()
+            for name, param in self.model.named_parameters()
+            if param.requires_grad
+        }
+        save_file(trainable, os.path.join(output_dir, "trainable.safetensors"))
 
     def _save_checkpoint(self, model, trial=None, **kwargs):
         super()._save_checkpoint(model, trial=trial, **kwargs)
@@ -666,6 +904,19 @@ class Trainer(transformers.Trainer):
                     "eps": self.args.adam_epsilon,
                     "adamw_mode": True,
                 }
+
+            if self.args.cpu_offload_optimizer:
+                optimizer_cls = CPUOffloadAdamW
+                optimizer_kwargs = {
+                    "lr": self.args.learning_rate,
+                    "betas": (self.args.adam_beta1, self.args.adam_beta2),
+                    "eps": self.args.adam_epsilon,
+                    "offload_gradients": self.args.cpu_offload_gradients,
+                }
+                if self.args.cpu_offload_gradients:
+                    # the gradients leave the GPU during backward: the optimizer clips them on the CPU instead
+                    optimizer_kwargs["max_grad_norm"] = self.args.max_grad_norm
+                    self.args.max_grad_norm = 0.0
 
             self.optimizer = optimizer_cls(optimizer_grouped_parameters, **optimizer_kwargs)
 
@@ -982,3 +1233,353 @@ class RLTrainer(Trainer):
         if self.tokenizer is not None:
             self.tokenizer.save_pretrained(output_dir)
         print(f"Checkpoint saved to {output_dir}")
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Fine-tuning helpers for decoder-kv models: special tokens, freezing the backbone, LoRA adapters and memory-saving
+# weight casts. train.py uses them; they work on any GLiClassModel built in Python as well:
+#
+#     from gliclass.training import add_lora, merge_lora
+#     add_lora(model, rank=16, bf16=True)    # freeze the decoder, train adapters + scorer + special-token rows
+#     ...                                    # train
+#     merge_lora(model)                      # fold the adapters in; save_pretrained gives a plain GLiClass model
+# ----------------------------------------------------------------------------------------------------------------------
+
+
+def check_added_tokens(text_tokenizer, words):
+    """Fail loudly when a tokenizer cannot add tokens, e.g. Qwen4's remote-code tokenizer (Qwen4Tokenizer): there
+    len() does not grow and a second add_tokens call reuses the id of the first added token, so <<TASK>> would get
+    the id of <<LABEL>>. Use the repository's conventional tokenizer (tokenizer-compat) instead.
+    """
+    ids = [text_tokenizer.convert_tokens_to_ids(word) for word in words]
+    known = {
+        word: text_tokenizer.convert_tokens_to_ids(word)
+        for word in ("<<LABEL>>", "<<SEP>>", "<<EXAMPLE>>", TASK_TOKEN)
+        if word in text_tokenizer.get_vocab()
+    }
+    if len(set(known.values())) < len(known) or any(i is None or i >= len(text_tokenizer) for i in ids):
+        raise ValueError(
+            f"{type(text_tokenizer).__name__} did not add {words} as distinct tokens "
+            f"({known}, len {len(text_tokenizer)}). "
+            "Load the backbone's conventional tokenizer, e.g. AutoTokenizer.from_pretrained(name, "
+            "subfolder='tokenizer-compat') (gliclass.multimodal.load_processor picks it automatically)."
+        )
+
+
+SPECIAL_TOKEN_INIT_WORDS = {"<<LABEL>>": "label", "<<SEP>>": "text", "<<EXAMPLE>>": "example", "<<TASK>>": "task"}
+
+
+def init_special_token_embeddings(embeddings, text_tokenizer, new_ids, num_pretrained_rows):
+    """Initialize the rows of newly added special tokens from the embedding of a descriptive word.
+
+    Rows of new tokens are either mean-initialized by resize_token_embeddings or, when the backbone
+    has spare vocabulary rows (e.g. deberta-v2-xxlarge), left as never-trained pretrained rows that
+    look like [PAD]. Either way <<LABEL>>, <<SEP>> and <<EXAMPLE>> start nearly identical to each other
+    and with a much smaller norm than real tokens. Seeding each from a distinct word ("label", "text",
+    "example") and rescaling to the median norm of the pretrained vocabulary keeps them distinguishable.
+    """
+    weight = embeddings.weight
+    with torch.no_grad():
+        target_norm = weight[:num_pretrained_rows].float().norm(dim=-1).median()
+        for token, token_id in new_ids.items():
+            word = SPECIAL_TOKEN_INIT_WORDS.get(token, token.strip("<>").lower())
+            word_ids = [
+                i for i in text_tokenizer(word, add_special_tokens=False)["input_ids"] if i < num_pretrained_rows
+            ]
+            if not word_ids:
+                continue
+            vector = weight[word_ids].float().mean(dim=0)
+            weight[token_id] = (vector * target_norm / vector.norm()).to(weight.dtype)
+            print(f'Initialized {token} (id {token_id}) from "{word}" embedding, norm {target_norm:.3f}')
+
+
+def add_task_token(model, tokenizer):
+    """Give the model the <<TASK>> token of multi-task prompts (see gliclass.data_processing.format_labels).
+
+    A checkpoint trained without it gets one more embedding row, initialized like the other special tokens.
+    """
+    text_tokenizer = get_tokenizer(tokenizer)
+    if TASK_TOKEN not in text_tokenizer.get_vocab():
+        num_pretrained_rows = len(text_tokenizer)
+        text_tokenizer.add_tokens([TASK_TOKEN], special_tokens=True)
+        check_added_tokens(text_tokenizer, [TASK_TOKEN])
+        embeddings = model.resize_token_embeddings(len(text_tokenizer))
+        init_special_token_embeddings(
+            embeddings,
+            text_tokenizer,
+            {TASK_TOKEN: text_tokenizer.convert_tokens_to_ids(TASK_TOKEN)},
+            num_pretrained_rows,
+        )
+    model.config.task_token_index = text_tokenizer.convert_tokens_to_ids(TASK_TOKEN)
+    print(f"Multi-task prompts enabled: {TASK_TOKEN} is token {model.config.task_token_index}")
+
+
+def freeze_decoder(model, train_last_layers=None):
+    """decoder-kv: freeze the decoder backbone, train only the scorer.
+
+    Without train_last_layers the rows of the special tokens (<<LABEL>>, <<SEP>>, <<EXAMPLE>>) are new, so they
+    stay trainable: their gradients pass through a row mask and the embedding matrix is kept out of weight decay,
+    so every pretrained row stays exactly as loaded.
+
+    With train_last_layers (a fraction) the last layers of the decoder and its final norm train too. The input of
+    the first trainable layer is detached, so the backward pass stops there instead of running through all frozen
+    layers; the special token rows then stay at their initial values.
+    """
+    decoder = getattr(model.model, "decoder_model", None)
+    if decoder is None:
+        raise ValueError("--freeze_decoder / --train_last_layers require --architecture_type decoder-kv")
+    decoder.requires_grad_(False)
+    # the gates of the right-to-left linear-attention passes are new parameters: a frozen backbone still learns
+    # how much of them to use (see gliclass.bidirectional)
+    for gate in backward_gates(decoder):
+        gate.requires_grad_(True)
+
+    if train_last_layers is not None:
+        if not 0 < train_last_layers <= 1:
+            raise ValueError(f"--train_last_layers must be in (0, 1], got {train_last_layers}")
+        text_model = getattr(decoder, "language_model", decoder)
+        layers = text_model.layers
+        num_trainable = math.ceil(train_last_layers * len(layers))
+        first_trainable = len(layers) - num_trainable
+        for layer in layers[first_trainable:]:
+            layer.requires_grad_(True)
+        if getattr(text_model, "norm", None) is not None:
+            text_model.norm.requires_grad_(True)
+
+        # gradient checkpointing makes the embedding output require grad (enable_input_require_grads),
+        # which would otherwise backpropagate through all frozen layers for nothing
+        def detach_hidden_states(_module, args, kwargs):
+            if args:
+                return (args[0].detach(), *args[1:]), kwargs
+            return args, {**kwargs, "hidden_states": kwargs["hidden_states"].detach()}
+
+        layers[first_trainable].register_forward_pre_hook(detach_hidden_states, with_kwargs=True)
+        trainable = sum(param.numel() for param in model.parameters() if param.requires_grad)
+        total = sum(param.numel() for param in model.parameters())
+        print(
+            f"Decoder frozen except its last {num_trainable} of {len(layers)} layers "
+            f"(layers {first_trainable}-{len(layers) - 1}) and final norm: "
+            f"{trainable / 1e6:.1f}M of {total / 1e6:.1f}M parameters receive gradients"
+        )
+        return
+
+    config = model.config
+    special_ids = sorted(
+        {
+            index
+            for index in (
+                config.class_token_index,
+                config.text_token_index,
+                config.example_token_index,
+                getattr(config, "sep_token_index", None),
+                getattr(config, "task_token_index", None),
+            )
+            if index is not None and index >= 0
+        }
+    )
+    embeddings = decoder.get_input_embeddings().weight
+    special_ids = [index for index in special_ids if index < embeddings.shape[0]]
+    if special_ids:
+        mask = torch.zeros(embeddings.shape[0], 1, device=embeddings.device, dtype=embeddings.dtype)
+        mask[special_ids] = 1.0
+        embeddings.requires_grad_(True)
+        embeddings.register_hook(lambda grad: grad * mask.to(grad.device, grad.dtype))
+        model.no_weight_decay_param_names = {name for name, param in model.named_parameters() if param is embeddings}
+
+    trainable = sum(param.numel() for param in model.parameters() if param.requires_grad and param is not embeddings)
+    trainable += len(special_ids) * embeddings.shape[1]
+    total = sum(param.numel() for param in model.parameters())
+    print(
+        f"Decoder frozen (special token rows {special_ids} stay trainable): "
+        f"{trainable / 1e6:.1f}M of {total / 1e6:.1f}M parameters receive gradients"
+    )
+
+
+# attention, linear-attention and dense MLP projections of the Qwen backbones (MoE: the shared expert). The routed
+# MoE experts are 3D parameters, not nn.Linear modules: they get adapters only with add_lora(expert_rank=...).
+LORA_TARGETS = (
+    r".*\.(self_attn\.(q|k|v|o)_proj|linear_attn\.(in_proj_qkv|in_proj_z|out_proj)"
+    r"|mlp\.(shared_expert\.)?(gate|up|down)_proj)"
+)
+# the 3D weights of the routed experts (e.g. Qwen4-MoE: 256 experts per layer, 8 active per token)
+LORA_EXPERT_PARAMETERS = ("mlp.experts.gate_up_proj", "mlp.experts.down_proj")
+# rank_pattern / alpha_pattern key: PEFT matches it against the full parameter name, e.g. layers.0.mlp.experts.down_proj
+EXPERT_KEY = r"mlp\.experts\.(gate_up_proj|down_proj)"
+
+
+def add_lora(
+    model, rank, alpha=None, dropout=0.0, targets=LORA_TARGETS, bf16=False, expert_rank=None, expert_alpha=None
+):
+    """decoder-kv: freeze the decoder and train LoRA adapters on its linear layers (plus the scorer and, as with
+    --freeze_decoder, the rows of the special tokens). With bf16 the frozen base weights are stored in bf16.
+
+    With expert_rank the routed MoE experts get adapters as well: every expert has its own rank-expert_rank pair on
+    its gate_up_proj and down_proj (PEFT target_parameters). Without them the adapters of an MoE backbone only reach
+    the shared expert, a small share of the MLP each token runs through (Qwen4-35B-A3B: 1 of 9 experts).
+    """
+    from peft import LoraConfig, inject_adapter_in_model
+
+    decoder = getattr(model.model, "decoder_model", None)
+    if decoder is None:
+        raise ValueError("--lora_rank requires --architecture_type decoder-kv")
+    expert_kwargs = {}
+    if expert_rank:
+        if dropout:
+            raise ValueError("--lora_expert_rank needs --lora_dropout 0 (PEFT expert adapters have no dropout)")
+        has_experts = [
+            name for name, _ in decoder.named_parameters() if any(name.endswith(p) for p in LORA_EXPERT_PARAMETERS)
+        ]
+        if not has_experts:
+            raise ValueError(f"--lora_expert_rank: the decoder has no routed expert weights {LORA_EXPERT_PARAMETERS}")
+        expert_kwargs = {
+            "target_parameters": list(LORA_EXPERT_PARAMETERS),
+            "rank_pattern": {EXPERT_KEY: expert_rank},
+            "alpha_pattern": {EXPERT_KEY: expert_alpha or 2 * expert_rank},
+        }
+    inject_adapter_in_model(
+        LoraConfig(r=rank, lora_alpha=alpha or 2 * rank, lora_dropout=dropout, target_modules=targets, **expert_kwargs),
+        decoder,
+    )
+    freeze_decoder(model)
+    lora = {name: param for name, param in decoder.named_parameters() if "lora_" in name}
+    if not lora:
+        raise ValueError(f"--lora_targets matched no linear layer of the decoder: {targets}")
+    for param in lora.values():
+        param.data = param.data.float()  # PEFT creates adapters in the base weight's dtype, e.g. bf16
+        param.requires_grad_(True)
+    if bf16:
+        cast_frozen_to_bf16(model)
+    expert = {name: param for name, param in lora.items() if ".mlp.experts." in name}
+    linear_params = sum(p.numel() for name, p in lora.items() if name not in expert) / 1e6
+    print(f"LoRA rank {rank}: {linear_params:.1f}M adapter parameters on {(len(lora) - len(expert)) // 2} layers")
+    if expert:
+        print(
+            f"LoRA expert rank {expert_rank}: {sum(p.numel() for p in expert.values()) / 1e6:.1f}M adapter "
+            f"parameters on {len(expert) // 2} routed-expert weights"
+        )
+
+
+def merge_lora(model):
+    """Fold the adapters into their layers (stored in fp32, so that small updates survive) and drop the adapters.
+
+    The routed-expert adapters are nested: the wrapper of down_proj wraps the one of gate_up_proj, which wraps the
+    experts module. Each chain is merged from the outside in and replaced by the experts module.
+    """
+    from peft.tuners.lora import LoraLayer
+
+    decoder = model.model.decoder_model
+    outermost = []  # (parent, attribute, wrapper); inner wrappers of a chain are merged with their outermost one
+    for name, module in decoder.named_modules():
+        parent_name, _, child_name = name.rpartition(".")
+        parent = decoder.get_submodule(parent_name) if parent_name else decoder
+        if isinstance(module, LoraLayer) and not isinstance(parent, LoraLayer):
+            outermost.append((parent, child_name, module))
+    merged = 0
+    for parent, child_name, module in outermost:
+        base = module.get_base_layer().to(torch.float32)
+        layer = module
+        while isinstance(layer, LoraLayer):
+            layer.merge()
+            merged += 1
+            layer = layer.base_layer
+        setattr(parent, child_name, base)
+    print(f"Merged {merged} LoRA adapters into the decoder")
+
+
+def freeze_ngram_embeddings(model, bf16=False):
+    """Freeze n-gram embedding tables, e.g. Qwen4-MoE's per-layer-embedding (PLE) table (20.5B parameters, 41 GB in
+    bf16, for Qwen4-35B-A3B). Only the table itself is frozen: the PLE projections, conv and norms keep training if
+    their layer does. With bf16 the frozen tables are stored in bf16 (frozen weights never need fp32).
+    """
+    tables = [module for name, module in model.named_modules() if name.endswith("ngram_embedding")]
+    if not tables:
+        print("WARNING: --freeze_ngram_embeddings: the model has no n-gram embedding table")
+        return
+    params = 0
+    for module in tables:
+        module.requires_grad_(False)
+        if bf16:
+            module.to(torch.bfloat16)
+        params += sum(param.numel() for param in module.parameters())
+    print(
+        f"Frozen {len(tables)} n-gram embedding table(s): {params / 1e9:.2f}B parameters"
+        + (" (stored in bf16)" if bf16 else "")
+    )
+
+
+def cast_trainable_to_bf16(model, minimal_size=4096):
+    """Store the large trainable decoder weights (linear, embedding, MoE experts) in bf16 for --cpu_offload_optimizer,
+    which keeps their fp32 master copies on the CPU. Norms, convolutions and small tensors stay fp32 on the GPU.
+    """
+    decoder = model.model.decoder_model
+    cast = 0
+    for module in decoder.modules():
+        if isinstance(module, (nn.Linear, nn.Embedding)) or type(module).__name__.endswith("Experts"):
+            for param in module.parameters(recurse=False):
+                if param.requires_grad and param.dtype == torch.float32 and param.numel() >= minimal_size:
+                    param.data = param.data.to(torch.bfloat16)
+                    cast += param.numel()
+    print(
+        f"Trainable decoder weights stored in bf16 on the GPU: {cast / 1e9:.2f}B parameters ({cast * 2 / 1e9:.1f} GB)"
+    )
+
+
+def _is_decoder_weight_module(module):
+    """The modules holding the bulk of a decoder's weights: linear, embedding and MoE expert weights (3D)."""
+    return isinstance(module, (nn.Linear, nn.Embedding)) or type(module).__name__.endswith("Experts")
+
+
+def to_fp32_keep_decoder_weights(model):
+    """Cast the model to fp32 except the decoder's linear / embedding / expert weights, which keep their loaded dtype.
+
+    For --bf16 runs whose frozen decoder weights end up in bf16 anyway (LoRA, --train_last_layers): casting the whole
+    model to fp32 first needs 4 bytes per parameter in CPU RAM (224 GB for Qwen4-35B-A3B) and gets the process killed
+    in a 250 GB container. Call upcast_trainable_decoder_weights once freezing is done: it gives the end state of a
+    full fp32 cast followed by cast_frozen_to_bf16.
+    """
+    decoder = model.model.decoder_model
+    keep = {id(p) for m in decoder.modules() if _is_decoder_weight_module(m) for p in m.parameters(recurse=False)}
+    for param in model.parameters():
+        if id(param) not in keep and param.is_floating_point() and param.dtype != torch.float32:
+            param.data = param.data.float()
+    for module in model.modules():
+        for name, buffer in module.named_buffers(recurse=False):
+            if buffer.is_floating_point() and buffer.dtype != torch.float32:
+                setattr(module, name, buffer.float())
+    return model
+
+
+def upcast_trainable_decoder_weights(model):
+    """After freezing: trainable weights (whole modules, so that a layer never mixes dtypes) back to fp32."""
+    decoder = model.model.decoder_model
+    upcast = 0
+    for module in decoder.modules():
+        if _is_decoder_weight_module(module) and any(p.requires_grad for p in module.parameters()):
+            low = [p for p in module.parameters() if p.is_floating_point() and p.dtype != torch.float32]
+            upcast += sum(p.numel() for p in low)
+            for p in low:
+                p.data = p.data.float()
+    for param in model.parameters():  # e.g. adapters created in bf16 next to bf16 base weights
+        if param.requires_grad and param.is_floating_point() and param.dtype != torch.float32:
+            upcast += param.numel()
+            param.data = param.data.float()
+    print(f"Trainable decoder weights upcast to fp32: {upcast / 1e6:.1f}M parameters")
+
+
+def cast_frozen_to_bf16(model):
+    """Store frozen decoder linear / embedding weights in bf16.
+
+    Under bf16 autocast every fp32 weight is cast to bf16 on each forward (twice with checkpoint recompute);
+    frozen weights never need fp32. Norms, convolutions, small fp32 parameters and trainable layers stay fp32.
+    """
+    decoder = model.model.decoder_model
+    saved = 0
+    for module in decoder.modules():
+        # MoE experts (e.g. Qwen4-MoE) keep their weights as 3D nn.Parameters instead of nn.Linear modules
+        is_experts = type(module).__name__.endswith("Experts")
+        if (isinstance(module, (nn.Linear, nn.Embedding)) or is_experts) and not any(
+            p.requires_grad for p in module.parameters()
+        ):
+            saved += sum(p.numel() for p in module.parameters() if p.dtype == torch.float32) * 2
+            module.to(torch.bfloat16)
+    print(f"Frozen decoder weights stored in bf16: {saved / 1e9:.1f} GB saved")

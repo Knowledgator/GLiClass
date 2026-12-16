@@ -1,5 +1,6 @@
 import os
 import warnings
+import contextlib
 from typing import Any, Tuple
 from pathlib import Path
 from dataclasses import dataclass
@@ -22,10 +23,11 @@ except ImportError:
 from .utils import MissedPackageException, is_module_available
 from .config import GLiClassModelConfig
 from .layers import FeaturesProjector, BiEncoderProjector, LayerwiseAttention, LstmSeq2SeqEncoder
+from .looping import LOOP_FIELDS, AnchoredLoop, find_text_layers, validate_loop_settings
 from .scorers import SCORER2OBJECT
 from .poolings import POOLING2OBJECT
 from .calibration import build_calibrator
-from .loss_functions import focal_loss_with_logits, sequence_contrastive_loss
+from .loss_functions import task_typed_loss, align_label_slots, focal_loss_with_logits, sequence_contrastive_loss
 
 IS_LLM2VEC = is_module_available("llm2vec")
 IS_PEFT = is_module_available("peft")
@@ -60,6 +62,9 @@ if IS_PEFT:
 # Keyword arguments that select one LoRA adapter per batch row when the text encoder is
 # wrapped by PolyLoRA. They go to the text encoder only, never to a separate label encoder.
 ADAPTER_KWARGS = ("adapter_ids", "weight_indices")
+
+
+_UNSET = object()  # "argument not given" for the loop setters, where None means "no loop layers"
 
 
 def _adapter_kwargs(**kwargs) -> dict:
@@ -307,6 +312,15 @@ class GLiClassBaseModel(nn.Module):  # ):
         if not self.config.embed_class_token:
             span_mask = span_mask & ~class_token_mask.unsqueeze(1)
 
+        task_token_index = getattr(self.config, "task_token_index", -1)
+        if task_token_index is not None and task_token_index >= 0:
+            # multi-task prompts: <<LABEL>>last label of a task<<TASK>>description of the next<<LABEL>>...
+            # a task description (the tokens whose last marker is <<TASK>>) belongs to no label
+            positions = torch.arange(input_ids.shape[-1], device=input_ids.device).unsqueeze(0)
+            last_class = torch.where(class_token_mask, positions, -1).cummax(dim=-1).values
+            last_task = torch.where(input_ids == task_token_index, positions, -1).cummax(dim=-1).values
+            span_mask = span_mask & (last_class > last_task).unsqueeze(1)
+
         span_float = span_mask.to(token_embeds.dtype)  # (batch, max_embed_dim, seq)
         class_counts = span_float.sum(dim=-1, keepdim=True).clamp(min=1)
         classes_embedding = torch.einsum("bks,bsd->bkd", span_float, token_embeds) / class_counts
@@ -316,7 +330,18 @@ class GLiClassBaseModel(nn.Module):  # ):
 
         return classes_embedding, classes_embedding_mask
 
-    def get_loss(self, logits, labels, classes_embedding=None, classes_embedding_mask=None):
+    def get_loss(
+        self,
+        logits,
+        labels,
+        classes_embedding=None,
+        classes_embedding_mask=None,
+        label_loss_types=None,
+        label_groups=None,
+    ):
+        """label_loss_types / label_groups (batch, num_labels): the loss type and task of every label slot
+        (multi-label problems only, see ``task_typed_loss``); without them every slot gets the focal loss.
+        """
         loss = None
         if labels is not None:
             if self.config.problem_type is None:
@@ -351,24 +376,39 @@ class GLiClassBaseModel(nn.Module):  # ):
                 loss = loss_fct(logits.view(-1, self.num_labels), labels.view(-1))
             elif self.config.problem_type == "multi_label_classification":
                 ignore_index = getattr(self.config, "ignore_index", -100)
-                all_losses = focal_loss_with_logits(
-                    logits,
-                    labels,
-                    self.config.focal_loss_alpha,
-                    self.config.focal_loss_gamma,
-                    "none",
-                    ignore_index=ignore_index,
-                )
                 # padded label slots must not count towards the normalizer, otherwise the loss shrinks
                 # with the amount of padding in the batch
                 valid = labels.ne(ignore_index)
                 if classes_embedding_mask is not None:
                     valid = valid & classes_embedding_mask.bool()
-                masked_sum = (all_losses * valid).sum()
+                if label_loss_types is not None:
+                    num_labels = labels.shape[-1]
+                    loss_sum, units = task_typed_loss(
+                        logits,
+                        labels,
+                        valid,
+                        align_label_slots(label_loss_types, num_labels),
+                        align_label_slots(
+                            label_groups if label_groups is not None else torch.zeros_like(label_loss_types), num_labels
+                        ),
+                        self.config.focal_loss_alpha,
+                        self.config.focal_loss_gamma,
+                    )
+                    masked_sum, count = loss_sum.sum(), units.sum()
+                else:
+                    all_losses = focal_loss_with_logits(
+                        logits,
+                        labels,
+                        self.config.focal_loss_alpha,
+                        self.config.focal_loss_gamma,
+                        "none",
+                        ignore_index=ignore_index,
+                    )
+                    masked_sum, count = (all_losses * valid).sum(), valid.sum()
                 if self.config.focal_loss_reduction == "sum":
                     loss = masked_sum
                 else:
-                    loss = masked_sum / valid.sum().clamp_min(1)
+                    loss = masked_sum / count.clamp_min(1)
 
             if self.config.contrastive_loss_coef > 0 and classes_embedding is not None:
                 contrastive_loss = sequence_contrastive_loss(classes_embedding, classes_embedding_mask)
@@ -473,7 +513,16 @@ class GLiClassUniEncoder(GLiClassBaseModel):
 
         return segment_ids
 
-    def process_encoder_output(self, input_ids, attention_mask, encoder_layer, labels=None, max_num_classes=None):
+    def process_encoder_output(
+        self,
+        input_ids,
+        attention_mask,
+        encoder_layer,
+        labels=None,
+        max_num_classes=None,
+        label_loss_types=None,
+        label_groups=None,
+    ):
         classes_embedding, classes_embedding_mask, text_token_embeddings, text_mask = self._extract_class_features(
             encoder_layer, input_ids, attention_mask, max_num_classes
         )
@@ -495,7 +544,7 @@ class GLiClassUniEncoder(GLiClassBaseModel):
         if self.config.normalize_features:
             logits = logits * self.logit_scale.to(classes_embedding.device)
 
-        loss = self.get_loss(logits, labels, classes_embedding, classes_embedding_mask)
+        loss = self.get_loss(logits, labels, classes_embedding, classes_embedding_mask, label_loss_types, label_groups)
         return (logits, loss, pooled_output, classes_embedding, classes_embedding_mask)
 
     def forward(
@@ -510,6 +559,8 @@ class GLiClassUniEncoder(GLiClassBaseModel):
         output_class_embeddings: bool | None = None,
         return_dict: bool | None = None,
         max_num_classes: int | None = None,
+        label_loss_types: torch.Tensor | None = None,
+        label_groups: torch.Tensor | None = None,
         **kwargs,
     ) -> Tuple | GLiClassOutput:
         r"""
@@ -556,7 +607,7 @@ class GLiClassUniEncoder(GLiClassBaseModel):
             loss = 0
             for encoder_layer in hidden_states:
                 logits, layer_loss, pooled_output, classes_embedding, classes_mask = self.process_encoder_output(
-                    input_ids, attention_mask, encoder_layer, labels, max_num_classes
+                    input_ids, attention_mask, encoder_layer, labels, max_num_classes, label_loss_types, label_groups
                 )
                 loss += layer_loss
         else:
@@ -568,7 +619,7 @@ class GLiClassUniEncoder(GLiClassBaseModel):
             else:
                 encoder_layer = outputs.hidden_states[self.config.encoder_layer_id]
             logits, loss, pooled_output, classes_embedding, classes_mask = self.process_encoder_output(
-                input_ids, attention_mask, encoder_layer, labels, max_num_classes
+                input_ids, attention_mask, encoder_layer, labels, max_num_classes, label_loss_types, label_groups
             )
 
         if not return_dict:
@@ -636,6 +687,8 @@ class GLiClassEncoderDecoder(GLiClassBaseModel):
         output_text_embeddings: bool | None = None,
         output_class_embeddings: bool | None = None,
         return_dict: bool | None = True,
+        label_loss_types: torch.Tensor | None = None,
+        label_groups: torch.Tensor | None = None,
         **kwargs,
     ) -> Tuple | SequenceClassifierOutput:
         r"""
@@ -688,7 +741,7 @@ class GLiClassEncoderDecoder(GLiClassBaseModel):
         if self.config.normalize_features:
             logits = logits * self.logit_scale.to(classes_embedding.device)
 
-        loss = self.get_loss(logits, labels, classes_embedding, classes_embedding_mask)
+        loss = self.get_loss(logits, labels, classes_embedding, classes_embedding_mask, label_loss_types, label_groups)
 
         if not return_dict:
             output = (logits, *outputs[1:])
@@ -740,6 +793,8 @@ class GLiClassEncoderDecoderCLS(GLiClassBaseModel):
         output_text_embeddings: bool | None = None,
         output_class_embeddings: bool | None = None,
         return_dict: bool | None = True,
+        label_loss_types: torch.Tensor | None = None,
+        label_groups: torch.Tensor | None = None,
         **kwargs,
     ) -> Tuple | SequenceClassifierOutput:
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
@@ -782,7 +837,7 @@ class GLiClassEncoderDecoderCLS(GLiClassBaseModel):
         if self.config.normalize_features:
             logits = logits * self.logit_scale.to(classes_embedding.device)
 
-        loss = self.get_loss(logits, labels, classes_embedding, classes_embedding_mask)
+        loss = self.get_loss(logits, labels, classes_embedding, classes_embedding_mask, label_loss_types, label_groups)
 
         if not return_dict:
             output = (logits, *outputs[1:])
@@ -885,6 +940,8 @@ class GLiClassBiEncoder(GLiClassBaseModel):
         return_dict: bool | None = None,
         adapter_ids: list[str] | None = None,
         weight_indices: torch.Tensor | None = None,
+        label_loss_types: torch.Tensor | None = None,
+        label_groups: torch.Tensor | None = None,
         **kwargs,
     ) -> Tuple | SequenceClassifierOutput:
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
@@ -898,7 +955,13 @@ class GLiClassBiEncoder(GLiClassBaseModel):
         if labels_mask is not None:
             logits = torch.where(labels_mask == 0, -1e3, logits)
 
-        loss = self.get_loss(logits, labels, classes_embedding_mask=labels_mask)
+        loss = self.get_loss(
+            logits,
+            labels,
+            classes_embedding_mask=labels_mask,
+            label_loss_types=label_loss_types,
+            label_groups=label_groups,
+        )
 
         if not return_dict:
             output = (logits,)
@@ -957,6 +1020,8 @@ class GLiClassBiEncoderFused(GLiClassBiEncoder):
         return_dict: bool | None = None,
         adapter_ids: list[str] | None = None,
         weight_indices: torch.Tensor | None = None,
+        label_loss_types: torch.Tensor | None = None,
+        label_groups: torch.Tensor | None = None,
         **kwargs,
     ) -> Tuple | SequenceClassifierOutput:
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
@@ -979,7 +1044,13 @@ class GLiClassBiEncoderFused(GLiClassBiEncoder):
         if labels_mask is not None:
             logits = torch.where(labels_mask == 0, -1e3, logits)
 
-        loss = self.get_loss(logits, labels, classes_embedding_mask=labels_mask)
+        loss = self.get_loss(
+            logits,
+            labels,
+            classes_embedding_mask=labels_mask,
+            label_loss_types=label_loss_types,
+            label_groups=label_groups,
+        )
 
         if not return_dict:
             output = (logits,)
@@ -1019,20 +1090,31 @@ class GLiClassDecoderKV(nn.Module):
             config.encoder_config = AutoConfig.from_pretrained(config.encoder_model_name)
 
         config_name = config.encoder_config.__class__.__name__
-        # EmbeddingGemma 2 is a bidirectional encoder without a KV cache: the whole sequence is encoded in one pass
-        self.bidirectional = config_name == "EmbeddingGemma2Config"
+        # EmbeddingGemma 2 is a bidirectional encoder; the causal Qwen and Gemma 4 backbones become bidirectional with
+        # config.bidirectional_decoder. Either way there is no KV cache: the whole sequence is encoded in one pass
+        self.is_encoder = config_name == "EmbeddingGemma2Config"
+        bidirectional_decoder = bool(getattr(config, "bidirectional_decoder", False)) and not self.is_encoder
+        self.bidirectional = self.is_encoder or bidirectional_decoder
+        bidirectional_gemma4 = bidirectional_decoder and config_name == "Gemma4Config"
+        if bidirectional_gemma4:
+            from .bidirectional import make_gemma4_config_bidirectional
+
+            make_gemma4_config_bidirectional(config.encoder_config)
 
         if getattr(config, "multimodal", False):
             # Base multi-modal model (no LM head): encodes images / audio and merges them into the sequence
             if config_name == "Qwen3_5Config":
                 from transformers.models.qwen3_5 import Qwen3_5Model as ModelClass
+            elif config_name == "Qwen4MoeConfig":
+                from transformers.models.qwen4_moe import Qwen4MoeModel as ModelClass
             elif config_name == "Gemma4Config":
                 from transformers.models.gemma4 import Gemma4Model as ModelClass
             elif config_name == "EmbeddingGemma2Config":
                 from transformers.models.embedding_gemma2 import EmbeddingGemma2Model as ModelClass
             else:
                 raise ValueError(
-                    f"multimodal decoder-kv requires Qwen3.5, Gemma 4 or EmbeddingGemma 2. Got: {config_name}"
+                    "multimodal decoder-kv requires Qwen3.5, Qwen4-MoE, Gemma 4 or EmbeddingGemma 2. "
+                    f"Got: {config_name}"
                 )
         elif config_name == "EmbeddingGemma2Config":
             from transformers.models.embedding_gemma2 import EmbeddingGemma2Model as ModelClass
@@ -1049,15 +1131,27 @@ class GLiClassDecoderKV(nn.Module):
 
             ModelClass = Qwen3_5TextModel
             config.encoder_config = config.encoder_config.text_config
+        elif config_name == "Qwen4MoeTextConfig":
+            from transformers.models.qwen4_moe import Qwen4MoeTextModel
+
+            ModelClass = Qwen4MoeTextModel
+        elif config_name == "Qwen4MoeConfig":
+            from transformers.models.qwen4_moe import Qwen4MoeTextModel
+
+            ModelClass = Qwen4MoeTextModel
+            config.encoder_config = config.encoder_config.text_config
         elif config_name == "Qwen3Config":
             from transformers import Qwen3Model
 
             ModelClass = Qwen3Model
         else:
-            raise ValueError(f"decoder-kv architecture requires Qwen3, Qwen3.5 or EmbeddingGemma 2. Got: {config_name}")
+            raise ValueError(
+                f"decoder-kv architecture requires Qwen3, Qwen3.5, Qwen4-MoE or EmbeddingGemma 2. Got: {config_name}"
+            )
 
-        if from_pretrained and self.bidirectional:
-            # pass the config so a text-only one (no vision / audio config) skips the media towers
+        if from_pretrained and (self.is_encoder or bidirectional_gemma4):
+            # pass the config so a text-only one (no vision / audio config) skips the media towers,
+            # and Gemma 4 is built with bidirectional attention
             self.decoder_model = ModelClass.from_pretrained(config.encoder_model_name, config=config.encoder_config)
         elif from_pretrained:
             self.decoder_model = ModelClass.from_pretrained(config.encoder_model_name)
@@ -1066,7 +1160,27 @@ class GLiClassDecoderKV(nn.Module):
             # multi-modal backbones build their sub-models in the config's dtype (e.g. bf16); match the scorer
             self.decoder_model.to(torch.get_default_dtype())
 
-        if self.bidirectional and not getattr(config, "use_embedding_projection", True):
+        # Optional attention kernel for the backbone, e.g. GLICLASS_DECODER_ATTN=flash_attention_4 (Blackwell)
+        decoder_attn = os.environ.get("GLICLASS_DECODER_ATTN")
+        if decoder_attn and hasattr(self.decoder_model, "set_attn_implementation"):
+            self.decoder_model.set_attn_implementation(decoder_attn)
+            print(f"Decoder attention implementation: {decoder_attn}")
+
+        # Optional experts implementation of a MoE backbone, e.g. GLICLASS_EXPERTS_IMPLEMENTATION=deepgemm
+        # (transformers: auto, grouped_mm, batched_mm, eager, deepgemm, sonicmoe). Unset: the backbone's default.
+        experts_implementation = os.environ.get("GLICLASS_EXPERTS_IMPLEMENTATION")
+        if experts_implementation and hasattr(self.decoder_model, "set_experts_implementation"):
+            self.decoder_model.set_experts_implementation(experts_implementation)
+            print(f"Decoder experts implementation: {experts_implementation}")
+
+        if bidirectional_decoder and not bidirectional_gemma4:
+            from .bidirectional import enable_bidirectional_attention
+
+            enable_bidirectional_attention(
+                self.decoder_model, linear_attention=bool(getattr(config, "bidirectional_linear_attention", False))
+            )
+
+        if self.is_encoder and not getattr(config, "use_embedding_projection", True):
             # scorer reads the final-norm hidden states (see GLiClassModelConfig.use_embedding_projection)
             text_model = getattr(self.decoder_model, "language_model", self.decoder_model)
             text_model.embedding_projection = nn.Identity()
@@ -1093,7 +1207,7 @@ class GLiClassDecoderKV(nn.Module):
 
         self.sep_token_id = config.sep_token_index
 
-    def get_loss(self, logits, labels, valid_labels=None):
+    def get_loss(self, logits, labels, valid_labels=None, label_loss_types=None, label_groups=None):
         loss = None
         if labels is not None:
             # Sequence truncation may cut label tokens → align labels to logits
@@ -1101,7 +1215,7 @@ class GLiClassDecoderKV(nn.Module):
             # single-label targets are class indices (batch,); only per-label targets need aligning
             if labels.dim() > 1 and labels.shape[-1] != num_labels:
                 labels = labels[:, :num_labels]
-            loss = self._per_sample_loss(logits, labels, valid_labels).mean()
+            loss = self._per_sample_loss(logits, labels, valid_labels, label_loss_types, label_groups).mean()
         return loss
 
     def _resolve_recurrence(self, use_recurrence=None, max_recurrent_steps=None, halt_threshold=None):
@@ -1127,16 +1241,35 @@ class GLiClassDecoderKV(nn.Module):
             halt_threshold = self.config.recurrent_halt_threshold
         return max_steps, halt_threshold
 
-    def _per_sample_loss(self, logits, labels, valid_labels=None):
+    def _per_sample_loss(self, logits, labels, valid_labels=None, label_loss_types=None, label_groups=None):
         """Unreduced loss per example, shape (batch,).
+
+        label_loss_types / label_groups (batch, num_labels), multi-label only: the loss type and task of every
+        label slot (see ``task_typed_loss``); without them every slot gets the focal loss.
 
         valid_labels (batch, num_labels) marks the example's real labels. Slots past them only exist because
         the batch is padded to its longest label list, so they are left out; otherwise the loss would depend
         on which examples share a batch.
         """
         if self.config.problem_type == "multi_label_classification":
-            from .loss_functions import focal_loss_with_logits
-
+            valid = labels.ne(self.config.ignore_index)
+            if valid_labels is not None:
+                valid = valid & valid_labels
+            if label_loss_types is not None:
+                num_labels = labels.shape[-1]
+                label_loss_types = align_label_slots(label_loss_types, num_labels)
+                if label_groups is None:
+                    label_groups = torch.zeros_like(label_loss_types)
+                loss_sum, units = task_typed_loss(
+                    logits,
+                    labels,
+                    valid,
+                    label_loss_types,
+                    align_label_slots(label_groups, num_labels),
+                    self.config.focal_loss_alpha,
+                    self.config.focal_loss_gamma,
+                )
+                return loss_sum / units.clamp_min(1)
             all_losses = focal_loss_with_logits(
                 logits,
                 labels,
@@ -1144,9 +1277,6 @@ class GLiClassDecoderKV(nn.Module):
                 self.config.focal_loss_gamma,
                 "none",
             )
-            valid = labels.ne(self.config.ignore_index)
-            if valid_labels is not None:
-                valid = valid & valid_labels
             return (all_losses * valid).sum(-1) / valid.sum(-1).clamp_min(1)
         elif self.config.problem_type == "single_label_classification":
             if valid_labels is not None:
@@ -1169,7 +1299,7 @@ class GLiClassDecoderKV(nn.Module):
         entropy = nn.functional.binary_cross_entropy_with_logits(logits, probs, reduction="none")
         return (entropy * valid_labels).sum(-1) / valid_labels.sum(-1).clamp_min(1)
 
-    def get_recurrent_loss(self, step_logits, labels, valid_labels=None):
+    def get_recurrent_loss(self, step_logits, labels, valid_labels=None, label_loss_types=None, label_groups=None):
         """Loss over all reasoning steps.
 
         loss = mean_t L_t                                                 (focal loss after every step)
@@ -1196,7 +1326,10 @@ class GLiClassDecoderKV(nn.Module):
             valid_labels = torch.ones_like(step_logits[-1], dtype=torch.bool)
 
         per_sample = torch.stack(
-            [self._per_sample_loss(logits, labels, valid_labels) for logits in step_logits]
+            [
+                self._per_sample_loss(logits, labels, valid_labels, label_loss_types, label_groups)
+                for logits in step_logits
+            ]
         )  # (T, B)
         step_losses = per_sample.mean(dim=1)
         loss = step_losses.mean()
@@ -1304,7 +1437,7 @@ class GLiClassDecoderKV(nn.Module):
     def _require_kv_cache(self):
         if self.bidirectional:
             raise ValueError(
-                f"{type(self.decoder_model).__name__} is a bidirectional encoder without a KV cache; "
+                f"{type(self.decoder_model).__name__} runs bidirectionally here and has no KV cache; "
                 "use the classic (non-streaming) decoder-kv pipeline."
             )
 
@@ -1395,6 +1528,8 @@ class GLiClassDecoderKV(nn.Module):
         output_text_embeddings: bool | None = None,
         output_class_embeddings: bool | None = None,
         max_num_classes: int | None = None,
+        label_loss_types: torch.Tensor | None = None,
+        label_groups: torch.Tensor | None = None,
         **kwargs,
     ):
         """Forward pass.
@@ -1422,9 +1557,10 @@ class GLiClassDecoderKV(nn.Module):
         if self.bidirectional:
             if past_key_values is not None or use_cache:
                 self._require_kv_cache()
-            # media positions come from the placeholder token ids; padding mm_token_type_ids are not accepted
-            kwargs.pop("mm_token_type_ids", None)
-            cache_kwargs = {}
+            if self.is_encoder:
+                # media positions come from the placeholder token ids; padding mm_token_type_ids are not accepted
+                kwargs.pop("mm_token_type_ids", None)
+            cache_kwargs = {} if self.is_encoder else {"use_cache": False}
         else:
             cache_kwargs = {"past_key_values": past_key_values, "use_cache": use_cache}
 
@@ -1467,9 +1603,11 @@ class GLiClassDecoderKV(nn.Module):
         recurrent_losses = recurrent_entropies = None
         valid_labels = self.scorer._valid_label_mask(label_ids, label_mask, logits.shape[-1])
         if len(step_logits) > 1 and labels is not None:
-            loss, recurrent_losses, recurrent_entropies = self.get_recurrent_loss(step_logits, labels, valid_labels)
+            loss, recurrent_losses, recurrent_entropies = self.get_recurrent_loss(
+                step_logits, labels, valid_labels, label_loss_types, label_groups
+            )
         else:
-            loss = self.get_loss(logits, labels, valid_labels)
+            loss = self.get_loss(logits, labels, valid_labels, label_loss_types, label_groups)
 
         if not return_dict:
             output = (logits,)
@@ -1509,6 +1647,10 @@ class GLiClassModel(GLiClassPreTrainedModel):
         elif config.architecture_type == "decoder-kv":
             self.model = GLiClassDecoderKV(config, from_pretrained)
         self.calibrator = build_calibrator(config) if getattr(config, "use_calibrator", False) else None
+        self._loop = None
+        if getattr(config, "loop_layers", None):
+            # also reached from from_pretrained(..., loop_layers=[...], loop_steps=K): those kwargs set the config
+            self.set_loop()
         self.post_init()
 
     def add_calibrator(self, hidden_size=None, beta_max=None, dropout=None, use_bias=None):
@@ -1542,6 +1684,70 @@ class GLiClassModel(GLiClassPreTrainedModel):
         if not keep_class_embeddings:
             outputs.class_embeddings = None
         return outputs
+
+    # ---- anchored looping of text-encoder layers (gliclass/looping.py) ----
+
+    @property
+    def loop_settings(self) -> dict:
+        """The loop settings in effect here: the config's, with any `looping(...)` override of this context."""
+        if self._loop is None:
+            return {name: getattr(self.config, name, None) for name in LOOP_FIELDS}
+        return self._loop.settings()
+
+    def _loop_values(self, layers, steps, beta, pin_routing) -> dict:
+        values = {"loop_steps": steps, "loop_beta": beta, "loop_pin_routing": pin_routing}
+        values = {key: value for key, value in values.items() if value is not None}
+        if layers is not _UNSET:
+            values["loop_layers"] = None if layers is None else [int(i) for i in layers]
+        return values
+
+    def _ensure_loop(self, layers) -> None:
+        if layers and self._loop is None:
+            self._loop = AnchoredLoop(self.config, find_text_layers(self))
+        if self._loop is not None:
+            self._loop.normalize_layers(layers)
+
+    def set_loop(self, layers=_UNSET, steps=None, beta=None, pin_routing=None) -> dict:
+        """Set the anchored-loop settings and record them in the config (saved by `save_pretrained`).
+
+        Args:
+            layers: indices of the text-encoder layers to loop (negative from the end); None turns looping off.
+            steps: sub-steps K per looped layer; 1 is the unmodified model.
+            beta: weight of the anchor (the layer's plain output) in the result.
+            pin_routing: keep the MoE routing of the anchor pass in the sub-steps.
+        Unset arguments keep their current value. Returns the new settings.
+        """
+        values = self._loop_values(layers, steps, beta, pin_routing)
+        settings = {**{name: getattr(self.config, name, None) for name in LOOP_FIELDS}, **values}
+        settings["loop_steps"] = 1 if settings["loop_steps"] is None else settings["loop_steps"]
+        settings["loop_beta"] = 0.5 if settings["loop_beta"] is None else settings["loop_beta"]
+        settings["loop_pin_routing"] = True if settings["loop_pin_routing"] is None else settings["loop_pin_routing"]
+        validate_loop_settings(*(settings[name] for name in LOOP_FIELDS))
+        self._ensure_loop(settings["loop_layers"])
+        for name, value in settings.items():
+            setattr(self.config, name, value)
+        return dict(settings)
+
+    def disable_loop(self) -> dict:
+        """Turn looping off (loop_steps=1, the unmodified model); the looped layers are kept for `set_loop(steps=K)`."""
+        return self.set_loop(steps=1)
+
+    @contextlib.contextmanager
+    def looping(self, layers=_UNSET, steps=None, beta=None, pin_routing=None):
+        """Use these loop settings inside the block only, e.g. `with model.looping(steps=4): ...`.
+
+        The config is not changed, and the override holds for the current thread / asyncio task only, so
+        concurrent requests can use different settings. Arguments are those of `set_loop`.
+        """
+        values = self._loop_values(layers, steps, beta, pin_routing)
+        self._ensure_loop(values.get("loop_layers"))
+        if self._loop is None:  # nothing patched and no layers given: looping stays off
+            if values.get("loop_steps", 1) > 1:
+                raise ValueError("No loop layers are set: pass layers=[...] or set config.loop_layers.")
+            yield
+            return
+        with self._loop.override(**values):
+            yield
 
     def encoder_modules(self) -> dict[str, nn.Module]:
         """The transformer backbone(s) of the model, by attribute name on ``self.model``."""
@@ -1719,6 +1925,16 @@ class GLiClassModel(GLiClassPreTrainedModel):
         for key in ADAPTER_KWARGS:
             if kwargs.get(key) is None:
                 kwargs.pop(key, None)
+        loop_kwargs = {key: kwargs.pop(key) for key in LOOP_FIELDS if key in kwargs}
+        if any(value is not None for value in loop_kwargs.values()):
+            # per-call loop settings, e.g. model(**inputs, loop_steps=4)
+            with self.looping(
+                layers=loop_kwargs.get("loop_layers", _UNSET),
+                steps=loop_kwargs.get("loop_steps"),
+                beta=loop_kwargs.get("loop_beta"),
+                pin_routing=loop_kwargs.get("loop_pin_routing"),
+            ):
+                return self.forward(*args, **kwargs)
         if self.calibrator is None:
             return self.model(*args, **kwargs)
 

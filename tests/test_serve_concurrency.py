@@ -496,3 +496,33 @@ def test_v1_info_routes_and_http_errors(server_url):
     assert _get(_v1(server_url, "/process"))[0] == 422  # GET on a POST route
     status, body = _post(_v1(server_url, "/process"), raw=b"x" * 10_000_001)
     assert (status, body["error"]["code"]) == (413, "PAYLOAD_TOO_LARGE")
+
+
+def test_systemone_route_answers_questions_and_reports_errors_as_detail(server_url):
+    questions = {
+        "about_sport": {"type": "noul", "instructions": "The text is about sport"},
+        "topic": {"type": "choice", "instructions": "Topic:", "criteria": dict.fromkeys(LABELS)},
+        "topics": {"type": "choice", "criteria": dict.fromkeys(LABELS), "multi_label": True, "threshold": 0.0},
+        "interest": {"type": "score", "criteria": ["boring", "fine", "exciting"]},
+    }
+    body = {"model": MODEL, "state": TEXTS[0], "questions": questions}
+    status, response = _post(_v1(server_url, "/systemone"), body)
+
+    assert status == 200 and response["model"] == MODEL
+    answers = response["answers"]
+    assert 0.0 <= answers["about_sport"]["noul"] <= 1.0
+    assert answers["topic"]["choice"] in LABELS and _close(sum(answers["topic"]["probabilities"].values()), 1.0)
+    assert answers["topics"]["choices"] == LABELS
+    assert 0.0 <= answers["interest"]["score"] <= 2.0
+    assert response["usage"]["rows"] == 4 and response["usage"]["multitask"] is False
+
+    capabilities = _get(_v1(server_url, f"/models/{MODEL}/capabilities"))[1]
+    status, packed = _post(_v1(server_url, "/systemone"), {**body, "options": {"multitask": True}})
+    assert status == 200 and packed["usage"]["multitask"] is capabilities["extensions"]["multitask"]
+
+    assert _get(_v1(server_url, "/models"))[1]["models"][0]["name"] == MODEL
+    status, error = _post(_v1(server_url, "/systemone"), {**body, "questions": {"q": {"type": "box"}}})
+    assert status == 422 and error["detail"][0]["loc"] == ["body", "questions", "q", "type"]
+    assert _post(_v1(server_url, "/systemone"), {**body, "model": "nope"})[0] == 400
+    assert _post(_v1(server_url, "/systemone"), raw=b"{not json")[0] == 400
+    assert _get(_v1(server_url, "/systemone"))[0] == 405

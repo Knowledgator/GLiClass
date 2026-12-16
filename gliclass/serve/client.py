@@ -41,6 +41,7 @@ class GLiClassClient:
         examples: list[dict] | None = None,
         prompt: str | list[str] | None = None,
         adapter_id: str | None = None,
+        loop: bool | None = None,
     ) -> list[list[dict]]:
         """Classify text(s) - same interface as pipeline.
 
@@ -52,6 +53,7 @@ class GLiClassClient:
             examples: Optional list of example classifications
             prompt: Optional task description prompt (string or list)
             adapter_id: Optional LoRA adapter id
+            loop: False runs without the deployment's anchored looping (None / True keep it)
 
         Returns:
             List of results, one per text. Each result is a list of {"label": ..., "score": ...}
@@ -68,6 +70,8 @@ class GLiClassClient:
             payload["prompt"] = prompt
         if adapter_id is not None:
             payload["adapter_id"] = adapter_id
+        if loop is not None:
+            payload["loop"] = loop
 
         response = requests.post(self.url, json=payload, timeout=30)
         response.raise_for_status()
@@ -83,6 +87,7 @@ class GLiClassClient:
         examples: list[dict] | None = None,
         prompt: str | None = None,
         adapter_id: str | None = None,
+        loop: bool | None = None,
     ) -> list[dict]:
         """Classify a single text (convenience method).
 
@@ -98,7 +103,7 @@ class GLiClassClient:
         Returns:
             List of predictions: [{"label": ..., "score": ...}, ...]
         """
-        results = self(text, labels, threshold, multi_label, examples, prompt, adapter_id)
+        results = self(text, labels, threshold, multi_label, examples, prompt, adapter_id, loop)
         return results[0]
 
     def adapter_cache_status(self, adapter_id: str | None = None) -> dict:
@@ -180,6 +185,47 @@ class GLiClassClient:
     ) -> dict[str, Any]:
         """``POST /v1/process/batch``: items are ``{"id"?, "input", "tasks", "defaults"?, "options"?}``."""
         return self._request("POST", "/process/batch", self._body(defaults, options, model, items=items))
+
+    def systemone(
+        self,
+        state: Any,
+        questions: dict[str, dict[str, Any]],
+        *,
+        options: dict[str, Any] | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """``POST /v1/systemone``: one state, many named ``noul`` / ``choice`` / ``score`` questions.
+
+        ``options``: ``{"multitask": bool | None, "adapter_id": str | None, "loop": bool | None}`` (``loop: false``
+        answers without the deployment's anchored looping). A ``choice`` may set
+        ``multi_label: true`` (and a ``threshold``) to get every matching criterion in ``choices``.
+
+        Example:
+            >>> client.systemone(
+            ...     "I was charged twice, please refund me.",
+            ...     questions={
+            ...         "billing": {"type": "noul", "instructions": "The message is about billing"},
+            ...         "tone": {"type": "choice", "criteria": {"angry": "Upset or hostile", "calm": None}},
+            ...         "topics": {"type": "choice", "multi_label": True, "criteria": {"refund": None, "bug": None}},
+            ...         "urgency": {"type": "score", "criteria": ["Can wait", "This week", "Today"]},
+            ...     },
+            ...     options={"multitask": True},
+            ... )["answers"]["tone"]["choice"]
+        """
+        body: dict[str, Any] = {"model": model or self.model, "state": state, "questions": questions}
+        if options is not None:
+            body["options"] = options
+        response = requests.post(f"{self.url}/v1/systemone", json=body, timeout=self.timeout)
+        if response.status_code >= 400:
+            try:
+                detail = response.json().get("detail")
+            except ValueError:
+                detail = None
+            if detail is not None:
+                message = detail if isinstance(detail, str) else str(detail)
+                raise GLiClassAPIError("SYSTEMONE", message, status=response.status_code, details=detail)
+            response.raise_for_status()
+        return response.json()
 
     async def process_async(self, input: Any, tasks: dict[str, dict[str, Any]], **kwargs) -> dict[str, Any]:
         import asyncio

@@ -1,6 +1,6 @@
 """GLiClass serving module."""
 
-from .api import APIError
+from .api import APIError, SystemOneError
 from .config import GLiClassServeConfig
 from .memory import GLiClassMemoryEstimator
 from .server import GLiClassServer, GLiClassFactory, shutdown, serve_gliclass
@@ -13,6 +13,7 @@ __all__ = [
     "GLiClassMemoryEstimator",
     "GLiClassServeConfig",
     "GLiClassServer",
+    "SystemOneError",
     "serve_gliclass",
     "shutdown",
 ]

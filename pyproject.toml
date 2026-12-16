@@ -45,6 +45,23 @@ serve = [
     "requests>=2.31.0",
     "pyyaml>=6.0.0",
 ]
+# LoRA fine-tuning of decoder-kv backbones (gliclass.training.add_lora / merge_lora, train.py --lora_rank)
+lora = [
+    "peft>=0.22.0",
+]
+# image / audio inputs of multimodal decoder-kv models
+multimodal = [
+    "pillow>=10.0.0",
+    "torchvision",
+    "soundfile",
+    "soxr",
+]
+# fast kernels: FlashDeBERTa scorer, Qwen3.5 / Qwen4 linear-attention layers (need a CUDA build environment)
+kernels = [
+    "flashdeberta",
+    "causal-conv1d",
+    "flash-linear-attention",
+]
 
 [dependency-groups]
 # version pins are in uv.lock

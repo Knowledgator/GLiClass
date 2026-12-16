@@ -4,6 +4,7 @@ from transformers.models.auto import CONFIG_MAPPING
 from transformers.configuration_utils import PretrainedConfig
 
 from .utils import is_module_available
+from .looping import validate_loop_settings
 
 IS_TURBOT5 = is_module_available("turbot5")
 
@@ -29,6 +30,9 @@ class GLiClassModelConfig(PretrainedConfig):
         class_token_index=-1,
         text_token_index=-1,
         example_token_index=-1,
+        task_token_index=-1,
+        bidirectional_decoder=False,
+        bidirectional_linear_attention=False,
         ignore_index=-100,
         hidden_size=None,
         projector_hidden_act="gelu",
@@ -81,6 +85,10 @@ class GLiClassModelConfig(PretrainedConfig):
         multimodal=False,
         freeze_media_encoders=True,
         use_embedding_projection=None,
+        loop_layers=None,
+        loop_steps=1,
+        loop_beta=0.5,
+        loop_pin_routing=True,
         **kwargs,
     ):
         if isinstance(encoder_config, dict):
@@ -115,6 +123,11 @@ class GLiClassModelConfig(PretrainedConfig):
 
         # Multi-modal backbones have a composite config; text attributes live in its text config
         text_config = self.encoder_config.get_text_config()
+
+        # save_pretrained / from_pretrained run the backbone's weight conversions on the whole GLiClass model
+        # and read their settings from its config: Qwen4-MoE stores its n-gram embedding in this many shards
+        if hasattr(text_config, "split_ngram_parts"):
+            self.split_ngram_parts = text_config.split_ngram_parts
 
         # EmbeddingGemma 2 ends with embedding_projection (hidden_size -> embedding_dim), a head meant for
         # mean pooling + L2 normalization that scales token states ~30x; fed to the scorer, it blows up the
@@ -151,6 +164,17 @@ class GLiClassModelConfig(PretrainedConfig):
             self.example_token_index = self.vocab_size + 2
         else:
             self.example_token_index = example_token_index
+
+        # <<TASK>> opens a task block of a multi-task prompt; -1: the checkpoint has no such token
+        self.task_token_index = task_token_index
+
+        # decoder-kv with a Qwen3 / Qwen3.5 (3.8) / Qwen4 / Gemma 4 backbone: attention layers see the whole sequence
+        # instead of a causal prefix (see gliclass.bidirectional). The backbone then has no KV cache, so the
+        # sequence is encoded in one pass and streaming is not available.
+        self.bidirectional_decoder = bidirectional_decoder
+        # ... and the linear-attention layers of the hybrid backbones also run right-to-left, added through
+        # a per-layer gate that starts at zero
+        self.bidirectional_linear_attention = bidirectional_linear_attention
 
         self.ignore_index = ignore_index
         self.projector_hidden_act = projector_hidden_act
@@ -223,5 +247,14 @@ class GLiClassModelConfig(PretrainedConfig):
         # audio can be supplied next to text; freeze_media_encoders keeps those encoders fixed during training.
         self.multimodal = multimodal
         self.freeze_media_encoders = freeze_media_encoders
+
+        # Anchored looping of text-encoder layers at inference (see gliclass/looping.py): each layer in
+        # loop_layers runs loop_steps damped sub-steps and is mixed with its plain output by loop_beta.
+        # loop_steps=1 (or loop_layers=None) is the unmodified model. loop_pin_routing keeps MoE routing fixed.
+        validate_loop_settings(loop_layers, loop_steps, loop_beta, loop_pin_routing)
+        self.loop_layers = None if loop_layers is None else [int(i) for i in loop_layers]
+        self.loop_steps = loop_steps
+        self.loop_beta = float(loop_beta)
+        self.loop_pin_routing = loop_pin_routing
 
         super().__init__(problem_type=problem_type, **kwargs)

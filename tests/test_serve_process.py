@@ -446,8 +446,8 @@ def test_server_runs_rows_as_all_score_multi_label_rows_in_chunks():
     server.config = Mock(max_batch_size=2)
     calls = []
 
-    def run_batch_internal(texts, labels, threshold, multi_label, examples, prompt, adapter_ids):
-        calls.append((texts, labels, threshold, multi_label, examples, prompt, adapter_ids))
+    def run_batch_internal(texts, labels, threshold, multi_label, examples, prompt, adapter_ids, loop=None):
+        calls.append((texts, labels, threshold, multi_label, examples, prompt, adapter_ids, loop))
         return [[{"label": label, "score": 0.5} for label in row_labels] for row_labels in labels]
 
     server._run_batch_internal = run_batch_internal
@@ -460,6 +460,7 @@ def test_server_runs_rows_as_all_score_multi_label_rows_in_chunks():
     assert [call[0] for call in calls] == [["t0", "t1"], ["t2"]]
     assert all(call[2] == PROCESS_ALL_SCORES and call[3] is True for call in calls)
     assert calls[0][5] == [None, "p"] and calls[0][4] is None
+    assert calls[0][7] == [True, True]  # rows without a loop flag keep the deployment's looping
     assert outputs == [
         [{"label": "l0", "score": 0.5}],
         [{"label": "l1", "score": 0.5}],

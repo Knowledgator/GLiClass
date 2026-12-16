@@ -21,6 +21,10 @@ class GLiClassServeConfig:
     # (compute capability 8.9+, torchao; best with enable_compilation).
     quantization: str | None = None
 
+    # Experts implementation of a MoE decoder backbone (transformers: "auto", "grouped_mm", "batched_mm",
+    # "eager", "deepgemm", "sonicmoe"). None keeps the backbone's default ("auto").
+    experts_implementation: str | None = None
+
     max_model_len: int = 2048
     max_labels: int = -1
     max_labels_alloc: str | int = "dynamic"
@@ -48,10 +52,35 @@ class GLiClassServeConfig:
     max_input_chars: int = 1_000_000
     max_request_bytes: int = 10_000_000
     max_scale_steps: int = 21  # ``score`` tasks with a ``scale`` run one label per step
+    # In-sequence multi-tasking: the tasks of a request share one model row, each as a
+    # ``<<TASK>>instruction`` block followed by its labels, instead of one row per task. Needs a
+    # checkpoint trained with the <<TASK>> token; the server refuses to start otherwise.
+    # This is the default of a request: its ``options.multitask`` (true / false) overrides it,
+    # and true is honored on any checkpoint that has the token.
+    in_sequence_multitask: bool = False
+    # System One API (``{route_prefix}/v1/systemone``): text of a ``choice`` criterion shown to the
+    # model; {title} is its name. A criterion without a description is shown by its name alone.
+    systemone_criterion_template: str = "{title}: {description}"
+    # Softmax temperature of the System One ``choice`` / ``score`` / two-criteria ``noul`` answers:
+    # softmax(logits / T). None uses ``softmax_temperature`` of the checkpoint's config.json, else 1.0.
+    # A request overrides it with ``options.temperature``.
+    softmax_temperature: float | None = None
+
+    # Anchored looping of the text encoder's layers (gliclass/looping.py). None keeps the checkpoint's own
+    # value (its config.json); loop_steps: 1 turns looping off. A request turns it off for itself with
+    # ``options.loop: false`` (process and System One APIs) or ``"loop": false`` (legacy predict).
+    loop_layers: list[int] | None = None
+    loop_steps: int | None = None
+    loop_beta: float | None = None
+    loop_pin_routing: bool | None = None
 
     tokenizer_threads: int = 4
 
     enable_compilation: bool = False
+    # torch.compile mode. "reduce-overhead" replays the compiled graphs as CUDA graphs: every new
+    # batch shape is recorded once, so it suits traffic with few distinct shapes.
+    compile_mode: str | None = None
+    compile_recompile_limit: int = 256  # graphs torch may compile per code object before it gives up
     # Use FlashDeBERTa kernels for DeBERTa-v2/v3 encoders (needs the flashdeberta package).
     enable_flashdeberta: bool = False
     calibrate_on_startup: bool = False
@@ -89,9 +118,35 @@ class GLiClassServeConfig:
         from .api.labels import validate_template
 
         validate_template(self.label_template)
+        validate_template(self.systemone_criterion_template)
+        if self.softmax_temperature is not None:
+            from .api.systemone import check_temperature
+
+            self.softmax_temperature = check_temperature(self.softmax_temperature)
+        self._validate_loop()
         if self.max_batch_size not in self.precompiled_batch_sizes:
             self.precompiled_batch_sizes = sorted(set(self.precompiled_batch_sizes) | {self.max_batch_size})
         self.precompiled_batch_sizes = sorted(self.precompiled_batch_sizes)
+
+    def _validate_loop(self) -> None:
+        from gliclass.looping import validate_loop_settings
+
+        validate_loop_settings(
+            self.loop_layers,
+            1 if self.loop_steps is None else self.loop_steps,
+            0.5 if self.loop_beta is None else self.loop_beta,
+            True if self.loop_pin_routing is None else self.loop_pin_routing,
+        )
+
+    def loop_overrides(self) -> dict:
+        """The loop settings this deployment sets, as ``GLiClassModel.set_loop`` arguments (unset ones omitted)."""
+        values = {
+            "layers": self.loop_layers,
+            "steps": self.loop_steps,
+            "beta": self.loop_beta,
+            "pin_routing": self.loop_pin_routing,
+        }
+        return {key: value for key, value in values.items() if value is not None}
 
     def to_env_vars(self) -> dict:
         """Convert config to environment variables for model loading."""
@@ -100,6 +155,8 @@ class GLiClassServeConfig:
             env["TOKENIZERS_PARALLELISM"] = "true"
         if self.enable_flashdeberta:
             env["USE_FLASHDEBERTA"] = "1"
+        if self.experts_implementation:
+            env["GLICLASS_EXPERTS_IMPLEMENTATION"] = self.experts_implementation
         return env
 
     @classmethod

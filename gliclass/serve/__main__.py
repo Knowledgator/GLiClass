@@ -65,6 +65,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Use FlashDeBERTa kernels for DeBERTa-v2/v3 encoders",
     )
 
+    model_group.add_argument(
+        "--experts-implementation",
+        type=str,
+        default=None,
+        help="Experts implementation of a MoE decoder backbone: auto, grouped_mm, batched_mm, eager, "
+        "deepgemm or sonicmoe (default: the backbone's own, auto)",
+    )
+
     limits_group = parser.add_argument_group("Model Limits")
     limits_group.add_argument("--max-model-len", type=int, default=None, help="Maximum sequence length")
     limits_group.add_argument("--max-batch-size", type=int, default=None, help="Maximum batch size")
@@ -161,6 +169,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable torch.compile (also runs warmup for the precompiled batch sizes)",
     )
     perf_group.add_argument(
+        "--compile-mode",
+        type=str,
+        default=None,
+        choices=["default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"],
+        help="torch.compile mode; 'reduce-overhead' replays the compiled graphs as CUDA graphs",
+    )
+    perf_group.add_argument(
         "--precompile-on-startup",
         action="store_true",
         default=None,
@@ -247,6 +262,43 @@ def build_parser() -> argparse.ArgumentParser:
     process_group.add_argument(
         "--max-scale-steps", type=int, default=None, help="Maximum steps of a score task's scale (default: 21)"
     )
+    process_group.add_argument(
+        "--in-sequence-multitask",
+        action="store_true",
+        default=None,
+        help="Run the tasks of a request in one model row, each as a <<TASK>> block with its labels "
+        "(needs a checkpoint trained with the <<TASK>> token)",
+    )
+    process_group.add_argument(
+        "--systemone-criterion-template",
+        type=str,
+        default=None,
+        help="Text of a /v1/systemone choice criterion shown to the model (default: '{title}: {description}')",
+    )
+    process_group.add_argument(
+        "--softmax-temperature",
+        type=float,
+        default=None,
+        help="Softmax temperature of /v1/systemone choice / score / two-criteria noul answers, "
+        "softmax(logits / T) (default: softmax_temperature in the checkpoint's config.json, else 1.0; "
+        "a request may set options.temperature)",
+    )
+
+    loop_group = parser.add_argument_group("Anchored looping (default: the checkpoint's config.json)")
+    loop_group.add_argument(
+        "--loop-layers",
+        type=_parse_int_list,
+        default=None,
+        help="Comma-separated text-encoder layers to loop, negative from the end (e.g. '18,19,20,21')",
+    )
+    loop_group.add_argument("--loop-steps", type=int, default=None, help="Sub-steps per looped layer; 1 turns it off")
+    loop_group.add_argument("--loop-beta", type=float, default=None, help="Weight of the anchor (plain output)")
+    loop_group.add_argument(
+        "--loop-pin-routing",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Keep the MoE routing of the anchor pass in the sub-steps",
+    )
 
     polylora_group = parser.add_argument_group("PolyLoRA Configuration")
     polylora_group.add_argument(
@@ -324,6 +376,7 @@ def config_from_args(args: argparse.Namespace) -> GLiClassServeConfig:
         "device": args.device,
         "dtype": args.dtype,
         "quantization": args.quantization,
+        "experts_implementation": args.experts_implementation,
         "max_model_len": args.max_model_len,
         "max_batch_size": args.max_batch_size,
         "max_labels": args.max_labels,
@@ -342,6 +395,7 @@ def config_from_args(args: argparse.Namespace) -> GLiClassServeConfig:
         "ray_address": args.ray_address,
         "tokenizer_threads": args.tokenizer_threads,
         "enable_compilation": args.enable_compilation,
+        "compile_mode": args.compile_mode,
         "enable_flashdeberta": args.enable_flashdeberta,
         "precompile_on_startup": args.precompile_on_startup,
         "calibrate_on_startup": args.calibrate_on_startup,
@@ -371,6 +425,13 @@ def config_from_args(args: argparse.Namespace) -> GLiClassServeConfig:
         "max_input_chars": args.max_input_chars,
         "max_request_bytes": args.max_request_bytes,
         "max_scale_steps": args.max_scale_steps,
+        "in_sequence_multitask": args.in_sequence_multitask,
+        "systemone_criterion_template": args.systemone_criterion_template,
+        "softmax_temperature": args.softmax_temperature,
+        "loop_layers": args.loop_layers,
+        "loop_steps": args.loop_steps,
+        "loop_beta": args.loop_beta,
+        "loop_pin_routing": args.loop_pin_routing,
     }
     config.update(**cli_overrides)
     config.__post_init__()

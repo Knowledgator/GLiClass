@@ -11,6 +11,10 @@ max_labels_alloc: dynamic  # Memory allocation strategy: "dynamic", "fixed", or 
 # Thresholds
 default_threshold: 0.5
 
+# In-sequence multi-tasking: the tasks of a /v1/process request share one model row, each as a
+# <<TASK>>instruction block followed by its labels. Needs a checkpoint trained with the <<TASK>> token.
+in_sequence_multitask: false
+
 # Ray Serve deployment
 num_replicas: 1
 num_gpus_per_replica: 1.0

@@ -9,11 +9,13 @@ Ray or a model, so they can be used in-process and tested on their own:
 * ``request``      request validation into task specs, ``defaults`` resolution
 * ``engine``       row planning, batching, selection rules, result assembly
 * ``capabilities`` what the served checkpoint can run
+* ``systemone``    the System One compatible API (``POST /v1/systemone``) on the same engine
 """
 
 from .engine import ProcessEngine
 from .errors import ERROR_STATUS, APIError
 from .render import RenderedInput, render_input
+from .systemone import SystemOneError, SystemOneEngine
 from .capabilities import Capabilities, capabilities_from_config
 
 __all__ = [
@@ -22,6 +24,8 @@ __all__ = [
     "Capabilities",
     "ProcessEngine",
     "RenderedInput",
+    "SystemOneEngine",
+    "SystemOneError",
     "capabilities_from_config",
     "render_input",
 ]
