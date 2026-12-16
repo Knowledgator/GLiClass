@@ -147,6 +147,19 @@ def format_media_prefix(processor, num_images: int = 0, num_audio: int = 0) -> s
     return prefix
 
 
+def reserved_media_tokens(processor) -> tuple[str, ...]:
+    """The special tokens that mark media in this processor's text."""
+    names = ("image", "video", "audio", "vision_start", "vision_end", "boi", "eoi", "boa", "eoa")
+    tokens = (getattr(processor, f"{name}_token", None) for name in names)
+    return tuple(dict.fromkeys(token for token in tokens if isinstance(token, str) and token))
+
+
+def count_image_tokens(processor, image) -> int:
+    """Tokens a PIL image takes in the model input, with its begin and end markers."""
+    width, height = image.size
+    return processor._get_num_multimodal_tokens(image_sizes=[(height, width)])["num_image_tokens"][0] + 2
+
+
 def load_images(images):
     """Load images given as paths, URLs or PIL images."""
     from transformers.image_utils import load_image

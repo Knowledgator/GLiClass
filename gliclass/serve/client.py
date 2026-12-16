@@ -200,6 +200,9 @@ class GLiClassClient:
         answers without the deployment's anchored looping). A ``choice`` may set
         ``multi_label: true`` (and a ``threshold``) to get every matching criterion in ``choices``.
 
+        On a multi-modal checkpoint ``state`` may hold images as base64 data URLs:
+        ``["Product photo:", {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}}]``.
+
         Example:
             >>> client.systemone(
             ...     "I was charged twice, please refund me.",

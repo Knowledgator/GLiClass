@@ -78,7 +78,8 @@ class ProcessEngine:
     A row is ``{"text", "labels", "prompt", "examples", "adapter_id"}``; its output
     lists every label with its independent score, in label order. A row shared by
     several tasks also has ``"tasks": [{"description", "labels"}, ...]``; its
-    ``labels`` are those of all its tasks, in task order.
+    ``labels`` are those of all its tasks, in task order. The rows of a request with
+    images also have ``"images"`` and ``"image_tokens"``.
     """
 
     def __init__(
@@ -246,12 +247,12 @@ class ProcessEngine:
         return outcomes, plans
 
     def row_tokens(self, row: Row) -> int:
-        """Tokens of the full model input: text, prompt, labels (plus a marker each) and examples."""
+        """Tokens of the full model input: images, text, prompt, labels (plus a marker each) and examples."""
         parts = [row["text"], row["prompt"] or ""]
         parts += [f"{example['text']} {' '.join(example['labels'])}" for example in row["examples"] or []]
-        return sum(self.count_tokens(part) for part in parts if part) + sum(
-            self.count_tokens(label) + 1 for label in row["labels"]
-        )
+        text_tokens = sum(self.count_tokens(part) for part in parts if part)
+        label_tokens = sum(self.count_tokens(label) + 1 for label in row["labels"])
+        return text_tokens + label_tokens + row.get("image_tokens", 0)
 
     def plan(self, parsed: ParsedRequest) -> Plan:
         # Check every distinct adapter before anything runs; errors point to where it was set.
@@ -269,6 +270,7 @@ class ProcessEngine:
 
         plan = Plan(parsed=parsed)
         text = parsed.rendered.text
+        media = {"images": parsed.images, "image_tokens": parsed.image_tokens} if parsed.images else {}
         refs: dict[int, RowRef] = {}
         for pack in self.pack(parsed):
             if len(pack) > 1:
@@ -283,8 +285,9 @@ class ProcessEngine:
                     "examples": None,
                     "adapter_id": pack[0][1].adapter_id,
                     "loop": parsed.options.loop is not False,
+                    **media,
                 }
-                tokens = self.count_tokens(text) + sum(self.task_tokens(task) for _, task in pack)
+                tokens = parsed.image_tokens + self.count_tokens(text) + sum(self.task_tokens(task) for _, task in pack)
                 offset = 0
                 for position, (index, task) in enumerate(pack):
                     refs[index] = RowRef(task=task, row=row, tokens=0 if position else tokens, offset=offset)
@@ -298,13 +301,15 @@ class ProcessEngine:
                 "examples": task.examples,
                 "adapter_id": task.adapter_id,
                 "loop": parsed.options.loop is not False,
+                **media,
             }
             tokens = self.row_tokens(row)
             if tokens > self.max_tokens:
                 # Classification reads the whole input; truncating it would silently drop text.
                 raise APIError(
                     "INPUT_TOO_LONG",
-                    f"Task '{task.name}' needs about {tokens} tokens (input, prompt, labels, examples); "
+                    f"Task '{task.name}' needs about {tokens} tokens (input, prompt, labels, examples"
+                    f"{f', {parsed.image_tokens} for images' if parsed.images else ''}); "
                     f"the model window is {self.max_tokens}",
                     "/input",
                     {"task": task.name, "tokens": tokens, "max_input_tokens": self.max_tokens},
@@ -338,7 +343,7 @@ class ProcessEngine:
         if not self.uses_multitask(parsed):
             return [[item] for item in tasks]
         max_labels = self.capabilities.limit("max_labels_per_task")
-        text_tokens = self.count_tokens(parsed.rendered.text)
+        text_tokens = parsed.image_tokens + self.count_tokens(parsed.rendered.text)
         packs: list[list[tuple[int, TaskSpec]]] = []
         open_packs: dict[str | None, tuple[list[tuple[int, TaskSpec]], list[int]]] = {}
         for index, task in tasks:
@@ -366,7 +371,8 @@ class ProcessEngine:
         examples = json.dumps(row["examples"], sort_keys=True) if row["examples"] else None
         tasks = json.dumps(row["tasks"], sort_keys=True) if row.get("tasks") else None
         loop = row.get("loop", True)
-        return (row["text"], tuple(row["labels"]), row["prompt"], examples, row["adapter_id"], tasks, loop)
+        images = tuple(id(image) for image in row.get("images") or ())
+        return (row["text"], tuple(row["labels"]), row["prompt"], examples, row["adapter_id"], tasks, loop, images)
 
     def _schedule(self, plans: list[tuple[int, Plan]]) -> list[Row]:
         """Unique rows of all plans; every ``RowRef`` gets the slot of its row."""

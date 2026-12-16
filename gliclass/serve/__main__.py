@@ -260,6 +260,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-request-bytes", type=int, default=None, help="Maximum request body bytes (default: 10000000)"
     )
     process_group.add_argument(
+        "--max-images", type=int, default=None, help="Maximum images per System One request (default: 8)"
+    )
+    process_group.add_argument(
+        "--max-image-pixels", type=int, default=None, help="Maximum pixels per image (default: 50000000)"
+    )
+    process_group.add_argument(
+        "--max-image-tokens",
+        type=int,
+        default=None,
+        help="Downscale images to at most this many tokens (default: the checkpoint's limit)",
+    )
+    process_group.add_argument(
         "--max-scale-steps", type=int, default=None, help="Maximum steps of a score task's scale (default: 21)"
     )
     process_group.add_argument(
@@ -424,6 +436,9 @@ def config_from_args(args: argparse.Namespace) -> GLiClassServeConfig:
         "max_batch_items": args.max_batch_items,
         "max_input_chars": args.max_input_chars,
         "max_request_bytes": args.max_request_bytes,
+        "max_images": args.max_images,
+        "max_image_pixels": args.max_image_pixels,
+        "max_image_tokens": args.max_image_tokens,
         "max_scale_steps": args.max_scale_steps,
         "in_sequence_multitask": args.in_sequence_multitask,
         "systemone_criterion_template": args.systemone_criterion_template,

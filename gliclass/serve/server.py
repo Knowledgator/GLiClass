@@ -15,6 +15,7 @@ from transformers import AutoTokenizer
 
 from gliclass.model import GLiClassModel
 from gliclass.pipeline import ZeroShotClassificationPipeline, strip_task_specs, flatten_hierarchical_labels
+from gliclass.multimodal import is_processor, load_processor, count_image_tokens, reserved_media_tokens
 from gliclass.data_processing import LabelTask, TaskLabels
 
 from .api import APIError, ProcessEngine, capabilities_from_config
@@ -22,6 +23,7 @@ from .stats import BatchStats
 from .config import GLiClassServeConfig
 from .memory import GLiClassMemoryEstimator
 from .api.errors import is_error_payload
+from .api.images import ImageSupport
 from .api.systemone import SystemOneError, SystemOneEngine
 
 logger = logging.getLogger("ray.serve")
@@ -101,7 +103,7 @@ class GLiClassServer:
             logger.info("Applying quantization: %s", config.quantization)
             self.model.quantize(config.quantization)
 
-        self.tokenizer = AutoTokenizer.from_pretrained(config.model)
+        self.tokenizer = self._load_tokenizer()
         pipeline_kwargs = {
             "model": self.model,
             "tokenizer": self.tokenizer,
@@ -146,6 +148,43 @@ class GLiClassServer:
 
         self.batch_stats.reset()  # count request traffic only, not warmup and calibration
         logger.info("GLiClass server initialized successfully")
+
+    def _load_tokenizer(self):
+        """The tokenizer, or the processor of a multi-modal checkpoint (it prepares the images too)."""
+        model = self.config.model
+        if getattr(self.model.config, "multimodal", False):
+            try:
+                processor = load_processor(model, multimodal=True, max_image_tokens=self.config.max_image_tokens)
+                if is_processor(processor):
+                    size = getattr(processor.image_processor, "size", None) or {}
+                    merge_size = getattr(processor.image_processor, "merge_size", None)
+                    if merge_size and size.get("longest_edge"):
+                        largest = size["longest_edge"] // (processor.image_processor.patch_size * merge_size) ** 2
+                        if largest >= self.config.max_model_len:
+                            logger.warning(
+                                "One image may take %d tokens, more than max_model_len=%d: requests with large images "
+                                "will be rejected. Set max_image_tokens to downscale them instead.",
+                                largest,
+                                self.config.max_model_len,
+                            )
+                    return processor
+                reason = "it has no processor files"
+            except (OSError, ValueError, ImportError) as exc:
+                reason = str(exc)
+            logger.warning("Multi-modal checkpoint %s is served without image support: %s", model, reason)
+        return AutoTokenizer.from_pretrained(model)
+
+    @property
+    def image_support(self) -> ImageSupport | None:
+        """Image handling of the System One API; None when the deployment is text-only."""
+        if not is_processor(self.tokenizer):
+            return None
+        return ImageSupport(
+            count_tokens=functools.partial(count_image_tokens, self.tokenizer),
+            reserved_tokens=reserved_media_tokens(self.tokenizer),
+            max_images=self.config.max_images,
+            max_pixels=self.config.max_image_pixels,
+        )
 
     @property
     def loop_enabled(self) -> bool:
@@ -361,8 +400,9 @@ class GLiClassServer:
         self,
         texts: list[str],
         labels: list[str] | list[list[str]] | None = None,
+        images: list[list[Any] | None] | None = None,
     ) -> int:
-        """Total input word count: longest text + all label words.
+        """Total input word count: longest text + all label words + the tokens of the images.
 
         Labels are concatenated into input, so they extend effective seq length
         for every sample in the batch.
@@ -370,6 +410,7 @@ class GLiClassServer:
         Args:
             texts: Input texts
             labels: Label list
+            images: Images per text
 
         Returns:
             Estimated sequence length
@@ -381,7 +422,11 @@ class GLiClassServer:
                 prompt_words += max(sum(len(label.split()) for label in label_set) for label_set in labels)
             else:
                 prompt_words += sum(len(label.split()) for label in labels)
-        total = max_text_words + prompt_words
+        image_tokens = max(
+            (sum(count_image_tokens(self.tokenizer, image) for image in items or []) for items in images or []),
+            default=0,
+        )
+        total = max_text_words + prompt_words + image_tokens
         return min(max(total, self.config.calibration_min_seq_len), self.config.max_model_len)
 
     def _filter_labels(self, labels: list[str]) -> list[str]:
@@ -401,6 +446,7 @@ class GLiClassServer:
         prompt: str | list[str] | None = None,
         adapter_ids: str | list[str] | None = None,
         loop: bool | list[bool | None] | None = None,
+        images: list[list[Any] | None] | None = None,
     ) -> list[list[dict[str, Any]]]:
         """Run batch inference using the shared zero-shot pipeline.
 
@@ -413,6 +459,7 @@ class GLiClassServer:
             prompt: Shared prompt or one prompt per text
             adapter_ids: Shared LoRA adapter id or one adapter id per text
             loop: Shared or per-text anchored looping: False runs without it, True / None keep the deployment's
+            images: Images (PIL) per text, None or an empty list for a text without them
 
         Returns:
             List of prediction dicts
@@ -420,9 +467,11 @@ class GLiClassServer:
         adapter_ids = self._resolve_adapter_ids(adapter_ids, len(texts))
         loops = _row_loops(loop, len(texts))
         split_adapters = not self._polylora_mixes_adapters and adapter_ids is not None and len(set(adapter_ids)) > 1
-        if split_adapters or len(set(loops)) > 1:
+        if not images or not any(images):
+            images = None
+        if split_adapters or len(set(loops)) > 1 or (images and not all(images)):
             return self._run_batch_grouped(
-                texts, labels, threshold, multi_label, examples, prompt, adapter_ids, loops, split_adapters
+                texts, labels, threshold, multi_label, examples, prompt, adapter_ids, loops, split_adapters, images
             )
 
         if isinstance(multi_label, list):
@@ -441,13 +490,15 @@ class GLiClassServer:
                 examples=examples,
                 prompt=prompt,
                 adapter_ids=adapter_ids,
+                **({"images": images} if images else {}),
             )
 
     def _run_batch_grouped(
-        self, texts, labels, threshold, multi_label, examples, prompt, adapter_ids, loops, split_adapters
+        self, texts, labels, threshold, multi_label, examples, prompt, adapter_ids, loops, split_adapters, images=None
     ):
         """Run a mixed batch as sub-batches, in the original order: one per looping mode (rows that opted
-        out of looping run apart), and one per adapter when the encoder cannot mix adapters in a forward.
+        out of looping run apart), one per adapter when the encoder cannot mix adapters in a forward, and one
+        for the rows with images (a text row may contain media tokens, which only fail next to real images).
 
         Per-text arguments (lists with one value per text) are split with the texts; shared
         ones (one label list, one threshold, shared examples) go to every sub-batch.
@@ -470,15 +521,17 @@ class GLiClassServer:
         groups: dict[tuple, list[int]] = {}
         for index in range(num_texts):
             adapter_key = adapter_ids[index] if split_adapters else None
-            groups.setdefault((adapter_key, loops[index]), []).append(index)
+            groups.setdefault((adapter_key, loops[index], bool(images and images[index])), []).append(index)
 
         results: list[Any] = [None] * num_texts
-        for (adapter_key, loop), indices in groups.items():
+        for (adapter_key, loop, has_images), indices in groups.items():
             kwargs = {key: [value[i] for i in indices] if per_text[key] else value for key, value in values.items()}
             if split_adapters:
                 group_adapters = adapter_key
             else:
                 group_adapters = None if adapter_ids is None else [adapter_ids[i] for i in indices]
+            if has_images:
+                kwargs["images"] = [images[i] for i in indices]
             group_results = self._run_batch_internal(
                 [texts[i] for i in indices], adapter_ids=group_adapters, loop=loop, **kwargs
             )
@@ -568,6 +621,7 @@ class GLiClassServer:
                     max_num_classes=self._label_capacity(),
                     multitask_supported=self._multitask_supported(),
                     loop_enabled=self.loop_enabled,
+                    systemone_images=self.image_support is not None,
                 ),
                 max_tokens=self.config.max_model_len,
                 count_tokens=count_tokens,
@@ -582,6 +636,7 @@ class GLiClassServer:
         for start in range(0, len(rows), chunk):
             part = rows[start : start + chunk]
             examples = [row["examples"] for row in part]
+            images = [row.get("images") for row in part]
             outputs.extend(
                 self._run_batch_internal(
                     [row["text"] for row in part],
@@ -592,6 +647,7 @@ class GLiClassServer:
                     prompt=[row["prompt"] for row in part],
                     adapter_ids=[row["adapter_id"] for row in part],
                     loop=[row.get("loop", True) for row in part],
+                    **({"images": images} if any(images) else {}),
                 )
             )
         return outputs
@@ -616,6 +672,7 @@ class GLiClassServer:
                 self.process_engine,
                 criterion_template=self.config.systemone_criterion_template,
                 softmax_temperature=temperature,
+                images=self.image_support,
             )
         return engine
 
@@ -808,6 +865,7 @@ def _build_deployment(config: GLiClassServeConfig):
             prompts_list: list[str | None],
             adapter_ids: list[str | None],
             loops: list[bool],
+            images_list: list[list[Any] | None],
         ) -> list[list[dict[str, Any]]]:
             """Single forward pass over the Ray-accumulated batch.
 
@@ -824,6 +882,7 @@ def _build_deployment(config: GLiClassServeConfig):
                 seq_len=self.server.observed_seq_len(
                     texts,
                     labels=labels_list,
+                    images=images_list,
                 )
             )
             self._infer_batch.set_max_batch_size(next_max_batch)
@@ -838,6 +897,7 @@ def _build_deployment(config: GLiClassServeConfig):
                 prompt=prompts_list,
                 adapter_ids=adapter_ids,
                 loop=loops,
+                images=images_list,
             )
 
             return results
@@ -883,6 +943,7 @@ def _build_deployment(config: GLiClassServeConfig):
                 prompt,
                 adapter_id,
                 loop is not False,
+                None,
             )
             return without_logits(results)
 
@@ -906,6 +967,7 @@ def _build_deployment(config: GLiClassServeConfig):
                 row["prompt"],
                 row["adapter_id"],
                 row.get("loop", True),
+                row.get("images"),
             )
 
         async def process(self, body: Any) -> dict[str, Any]:
@@ -1307,6 +1369,7 @@ class GLiClassFactory:
 
         Pass ``state`` and ``questions`` (``model`` defaults to the served model), or a complete
         request as ``body``. ``options``: ``{"multitask": bool | None, "adapter_id": str | None}``.
+        On a multi-modal checkpoint ``state`` may hold ``image_url`` parts with base64 data URLs.
         """
         if body is None:
             body = {"model": model or self.model_id, "state": state, "questions": questions}
