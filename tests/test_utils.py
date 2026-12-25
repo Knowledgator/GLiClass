@@ -26,6 +26,17 @@ class TestIsModuleAvailable:
 class TestRetrievalAugmentedText:
     """Test suite for retrieval_augmented_text function."""
 
+    def test_keeps_examples_with_no_true_labels(self):
+        """Negative examples must reach the model, alone or next to positive ones."""
+        positive = {"text": "sent my application", "true_labels": ["post"], "all_labels": ["post"]}
+        negative = {"text": "the form crashed", "true_labels": [], "all_labels": ["post"]}
+        expected_negative = "<<EXAMPLE>> the form crashed  <<FALSE_LABEL>> post <</EXAMPLE>>"
+
+        assert expected_negative in retrieval_augmented_text("query", [negative])
+        result = retrieval_augmented_text("query", [positive, negative])
+        assert expected_negative in result
+        assert "<<TRUE_LABEL>> post" in result
+
     def test_with_structured_examples(self):
         """Should concatenate input text with structured examples."""
         text = "This is a test."
