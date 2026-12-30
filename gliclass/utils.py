@@ -40,10 +40,8 @@ def retrieval_augmented_text(text: str, examples: list) -> str:
         return text
 
     retrieved_examples = []
-    all_labels = {label for example in examples for label in example.get("true_labels", [])}
-    relevant_examples = [ex for ex in examples if set(ex.get("true_labels", [])) & all_labels]
 
-    for example in relevant_examples:
+    for example in examples:
         example_text = example["text"]
         true_labels = example.get("true_labels", [])
         all_labels = example.get("all_labels", [])
